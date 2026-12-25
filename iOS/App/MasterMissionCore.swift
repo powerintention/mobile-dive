@@ -143,6 +143,40 @@ enum DualScoreGate {
     }
 }
 
+
+// MARK: - Attributed quick votes (latest real mission attempt awaiting Oui / Non)
+
+/// A real mission attempt that can receive an attributed human Oui / Non vote.
+struct PendingMissionAttempt: Sendable, Equatable {
+    let missionId: String
+    let attemptId: String
+    let piloesPath: [String]
+    let intention: String
+    let masterIntentionScore: Double
+    let gestureConfidence: Double
+    let recordedAt: Date
+}
+
+enum VoteAttributionResult: Sendable, Equatable {
+    case recorded(PendingMissionAttempt)
+    case noPendingAttempt
+    case alreadyVoted
+    /// The supplied missionId was empty, generic or synthetic, so nothing was written.
+    case rejectedUnattributed
+}
+
+enum MissionAttribution {
+    /// Empty or generic/synthetic identifiers that never identify a real Master mission.
+    static func isUnattributed(_ raw: String) -> Bool {
+        let id = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if id.isEmpty { return true }
+        let exact: Set<String> = ["unknown", "none", "null", "nil", "quick", "voice", "manual", "settings", "generic", "synthetic"]
+        if exact.contains(id) { return true }
+        let prefixes = ["quick-", "voice-", "manual-", "settings-", "generic-", "synthetic-", "unknown-"]
+        return prefixes.contains { id.hasPrefix($0) }
+    }
+}
+
 // MARK: - Sovereign local feedback loop & Master mission report
 
 struct MasterFeedbackEvent: Codable, Sendable, Equatable, Identifiable {
@@ -197,6 +231,8 @@ final class MasterFeedbackStore: @unchecked Sendable {
     private var demotedMissionIds: Set<String> = []
     private var demotedIntentions: Set<String> = []
     private var storageHealthy = true
+    /// Real mission attempts registered locally, oldest first (rebuilt from automatic events on load).
+    private var attempts: [PendingMissionAttempt] = []
 
     init(fileURL: URL? = nil) {
         let resolved: URL
@@ -249,8 +285,151 @@ final class MasterFeedbackStore: @unchecked Sendable {
         lock.lock()
         events.append(event)
         appendLineLocked(event)
+        registerAttemptLocked(
+            missionId: missionId,
+            attemptId: attemptId,
+            piloesPath: piloesPath,
+            intention: intention,
+            masterIntentionScore: masterIntentionScore,
+            gestureConfidence: gestureConfidence,
+            recordedAt: now
+        )
         lock.unlock()
         return event
+    }
+
+    /// Records an automatic mission outcome and marks that real attempt as awaiting a human Oui / Non vote.
+    @discardableResult
+    func recordAutomaticOutcome(
+        missionId: String,
+        attemptId: String,
+        piloesPath: [String],
+        intention: String,
+        textDetected: Bool,
+        executionSucceeded: Bool,
+        masterIntentionScore: Double,
+        gestureConfidence: Double,
+        now: Date = Date()
+    ) -> MasterFeedbackEvent {
+        recordAutomaticFeedback(
+            missionId: missionId,
+            attemptId: attemptId,
+            piloesPath: piloesPath,
+            intention: intention,
+            textDetected: textDetected,
+            executionSucceeded: executionSucceeded,
+            masterIntentionScore: masterIntentionScore,
+            gestureConfidence: gestureConfidence,
+            now: now
+        )
+    }
+
+    /// Registers an active real mission attempt so later quick Oui / Non votes can be attributed to it.
+    /// Returns nil (and registers nothing) for empty, generic or synthetic identifiers.
+    @discardableResult
+    func registerMissionAttempt(
+        missionId: String,
+        attemptId: String,
+        piloesPath: [String],
+        intention: String,
+        masterIntentionScore: Double,
+        gestureConfidence: Double,
+        now: Date = Date()
+    ) -> PendingMissionAttempt? {
+        lock.lock()
+        defer { lock.unlock() }
+        return registerAttemptLocked(
+            missionId: missionId,
+            attemptId: attemptId,
+            piloesPath: piloesPath,
+            intention: intention,
+            masterIntentionScore: masterIntentionScore,
+            gestureConfidence: gestureConfidence,
+            recordedAt: now
+        )
+    }
+
+    /// Latest registered real mission attempt that has not yet received a human vote.
+    func latestPendingAttempt() -> PendingMissionAttempt? {
+        lock.lock()
+        defer { lock.unlock() }
+        return latestPendingAttemptLocked()
+    }
+
+    /// Attributes a quick human Oui / Non vote to the latest unvoted real mission attempt.
+    /// Never fabricates an identifier: returns .noPendingAttempt when nothing real is awaiting a vote.
+    func recordHumanVoteForLatestAttempt(confirmed: Bool, now: Date = Date()) -> VoteAttributionResult {
+        lock.lock()
+        defer { lock.unlock() }
+        guard let pending = latestPendingAttemptLocked() else { return .noPendingAttempt }
+        guard recordHumanVoteLocked(
+            missionId: pending.missionId,
+            attemptId: pending.attemptId,
+            piloesPath: pending.piloesPath,
+            intention: pending.intention,
+            confirmed: confirmed,
+            masterIntentionScore: pending.masterIntentionScore,
+            gestureConfidence: pending.gestureConfidence,
+            now: now
+        ) else {
+            return .alreadyVoted
+        }
+        return .recorded(pending)
+    }
+
+    /// Attributes a human vote to an explicitly named mission, using its latest matching attempt when known.
+    /// Generic/synthetic missionIds are rejected and never written.
+    func recordHumanVoteForMission(
+        missionId: String,
+        confirmed: Bool,
+        note: String? = nil,
+        now: Date = Date()
+    ) -> VoteAttributionResult {
+        let clean = missionId.trimmingCharacters(in: .whitespacesAndNewlines)
+        if MissionAttribution.isUnattributed(clean) { return .rejectedUnattributed }
+        lock.lock()
+        defer { lock.unlock() }
+        let matching = attempts.reversed().filter { $0.missionId == clean }
+        if let unvoted = matching.first(where: { !votedKeys.contains(Self.voteKey(missionId: $0.missionId, attemptId: $0.attemptId)) }) {
+            guard recordHumanVoteLocked(
+                missionId: unvoted.missionId,
+                attemptId: unvoted.attemptId,
+                piloesPath: unvoted.piloesPath,
+                intention: unvoted.intention,
+                confirmed: confirmed,
+                masterIntentionScore: unvoted.masterIntentionScore,
+                gestureConfidence: unvoted.gestureConfidence,
+                now: now
+            ) else {
+                return .alreadyVoted
+            }
+            return .recorded(unvoted)
+        }
+        if !matching.isEmpty { return .alreadyVoted }
+        // Explicit, real missionId with no locally registered attempt: attribute directly to that mission.
+        let cleanNote = note?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let explicit = PendingMissionAttempt(
+            missionId: clean,
+            attemptId: "explicit-1",
+            piloesPath: [],
+            intention: cleanNote.isEmpty ? clean : cleanNote,
+            masterIntentionScore: MasterChoice.threshold,
+            gestureConfidence: 1.0,
+            recordedAt: now
+        )
+        guard recordHumanVoteLocked(
+            missionId: explicit.missionId,
+            attemptId: explicit.attemptId,
+            piloesPath: explicit.piloesPath,
+            intention: explicit.intention,
+            confirmed: confirmed,
+            masterIntentionScore: explicit.masterIntentionScore,
+            gestureConfidence: explicit.gestureConfidence,
+            now: now
+        ) else {
+            return .alreadyVoted
+        }
+        return .recorded(explicit)
     }
 
     /// Records a human Oui/Non confirmation vote, deduplicated per (missionId, attemptId).
@@ -266,9 +445,39 @@ final class MasterFeedbackStore: @unchecked Sendable {
         gestureConfidence: Double,
         now: Date = Date()
     ) -> Bool {
-        let key = Self.voteKey(missionId: missionId, attemptId: attemptId)
+        // Never write an attributed Master vote for an empty, generic or synthetic identifier.
+        if MissionAttribution.isUnattributed(missionId) || attemptId.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            return false
+        }
         lock.lock()
         defer { lock.unlock() }
+        return recordHumanVoteLocked(
+            missionId: missionId,
+            attemptId: attemptId,
+            piloesPath: piloesPath,
+            intention: intention,
+            confirmed: confirmed,
+            masterIntentionScore: masterIntentionScore,
+            gestureConfidence: gestureConfidence,
+            now: now
+        )
+    }
+
+    /// Caller must hold lock.
+    private func recordHumanVoteLocked(
+        missionId: String,
+        attemptId: String,
+        piloesPath: [String],
+        intention: String,
+        confirmed: Bool,
+        masterIntentionScore: Double,
+        gestureConfidence: Double,
+        now: Date
+    ) -> Bool {
+        if MissionAttribution.isUnattributed(missionId) || attemptId.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            return false
+        }
+        let key = Self.voteKey(missionId: missionId, attemptId: attemptId)
         if votedKeys.contains(key) {
             return false
         }
@@ -405,6 +614,7 @@ final class MasterFeedbackStore: @unchecked Sendable {
         votedKeys.removeAll()
         demotedMissionIds.removeAll()
         demotedIntentions.removeAll()
+        attempts.removeAll()
         return backedUp
     }
 
@@ -421,6 +631,41 @@ final class MasterFeedbackStore: @unchecked Sendable {
         return "\(p)::\(i)"
     }
 
+    /// Caller must hold lock (or be inside init). Returns nil for unattributable identifiers.
+    @discardableResult
+    private func registerAttemptLocked(
+        missionId: String,
+        attemptId: String,
+        piloesPath: [String],
+        intention: String,
+        masterIntentionScore: Double,
+        gestureConfidence: Double,
+        recordedAt: Date
+    ) -> PendingMissionAttempt? {
+        let cleanMission = missionId.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanAttempt = attemptId.trimmingCharacters(in: .whitespacesAndNewlines)
+        if MissionAttribution.isUnattributed(cleanMission) || cleanAttempt.isEmpty { return nil }
+        let attempt = PendingMissionAttempt(
+            missionId: cleanMission,
+            attemptId: cleanAttempt,
+            piloesPath: piloesPath,
+            intention: intention,
+            masterIntentionScore: masterIntentionScore,
+            gestureConfidence: gestureConfidence,
+            recordedAt: recordedAt
+        )
+        attempts.removeAll { $0.missionId == cleanMission && $0.attemptId == cleanAttempt }
+        attempts.append(attempt)
+        return attempt
+    }
+
+    /// Caller must hold lock.
+    private func latestPendingAttemptLocked() -> PendingMissionAttempt? {
+        attempts.reversed().first { attempt in
+            !votedKeys.contains(Self.voteKey(missionId: attempt.missionId, attemptId: attempt.attemptId))
+        }
+    }
+
     private func loadFromDisk() {
         let fm = FileManager.default
         guard fm.fileExists(atPath: fileURL.path) else { return }
@@ -434,6 +679,18 @@ final class MasterFeedbackStore: @unchecked Sendable {
             guard let lineData = String(line).data(using: .utf8),
                   let ev = try? decoder.decode(MasterFeedbackEvent.self, from: lineData) else { continue }
             events.append(ev)
+            if ev.userConfirmedIntention == nil {
+                let recordedAt = ISO8601DateFormatter().date(from: ev.timestamp) ?? Date(timeIntervalSince1970: 0)
+                registerAttemptLocked(
+                    missionId: ev.missionId,
+                    attemptId: ev.attemptId,
+                    piloesPath: ev.piloesPath,
+                    intention: ev.intention,
+                    masterIntentionScore: ev.masterIntentionScore,
+                    gestureConfidence: ev.gestureConfidence,
+                    recordedAt: recordedAt
+                )
+            }
             if let confirmed = ev.userConfirmedIntention {
                 votedKeys.insert(Self.voteKey(missionId: ev.missionId, attemptId: ev.attemptId))
                 if !confirmed {

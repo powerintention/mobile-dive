@@ -464,16 +464,27 @@ import Foundation
             await before?.value
             guard !Task.isCancelled, let self else { return }
             if case .piloesFeedback(let confirmed, let missionId, let note) = command {
-                let id = missionId ?? "voice-\(Int(Date().timeIntervalSince1970))"
-                _ = MasterFeedbackStore.shared.recordHumanVote(
-                    missionId: id,
-                    attemptId: "voice-1",
-                    piloesPath: ["PILOES", "Voice"],
-                    intention: note ?? words,
-                    confirmed: confirmed,
-                    masterIntentionScore: MasterChoice.threshold,
-                    gestureConfidence: 1.0
-                )
+                let store = MasterFeedbackStore.shared
+                let explicit = missionId?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                let result: VoteAttributionResult
+                if !explicit.isEmpty && !MissionAttribution.isUnattributed(explicit) {
+                    result = store.recordHumanVoteForMission(missionId: explicit, confirmed: confirmed, note: note)
+                } else {
+                    // Never fabricate a "voice-<timestamp>" identifier: attribute to the latest real attempt.
+                    result = store.recordHumanVoteForLatestAttempt(confirmed: confirmed)
+                }
+                let vote = confirmed ? "Oui" : "Non"
+                let lang = self.languageCode
+                switch result {
+                case .recorded(let attempt):
+                    self.tell(lang == "fr" ? "Vote \(vote) attribué à la mission \(attempt.missionId)." : lang == "es" ? "Voto \(vote) atribuido a la misión \(attempt.missionId)." : "Vote \(vote) attributed to mission \(attempt.missionId).")
+                case .noPendingAttempt:
+                    self.tell(lang == "fr" ? "Aucune mission récente n’attend de vote Oui / Non." : lang == "es" ? "Ninguna misión reciente espera un voto Sí / No." : "No recent mission is awaiting a Yes / No vote.")
+                case .alreadyVoted:
+                    self.tell(lang == "fr" ? "Cette mission a déjà reçu un vote Oui / Non." : lang == "es" ? "Esta misión ya recibió un voto Sí / No." : "This mission already received a Yes / No vote.")
+                case .rejectedUnattributed:
+                    self.tell(lang == "fr" ? "Vote ignoré : identifiant de mission non attribuable." : lang == "es" ? "Voto ignorado: identificador de misión no atribuible." : "Vote ignored: unattributable mission identifier.")
+                }
             }
             let gate = ShortcutsBridge.requiresSafetyGate(command, enabled: SafetyChoice.enabled)
             if gate.needsConfirm, let reason = gate.reason {

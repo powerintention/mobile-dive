@@ -436,5 +436,136 @@ check(
     "Set-of-Mark returns .notFound for unknown index"
 )
 
+
+// MARK: 6. Attributed quick votes: no generic/synthetic identifiers, latest real attempt only
+
+let voteFile = tmp.appendingPathComponent("attributed_votes.jsonl")
+let voteStore = MasterFeedbackStore(fileURL: voteFile)
+
+check(voteStore.latestPendingAttempt() == nil, "No pending attempt before any mission ran")
+check(voteStore.recordHumanVoteForLatestAttempt(confirmed: true) == .noPendingAttempt, "Quick Oui with no mission returns .noPendingAttempt")
+check(voteStore.recordHumanVoteForLatestAttempt(confirmed: false) == .noPendingAttempt, "Quick Non with no mission returns .noPendingAttempt")
+check(voteStore.stats().humanYesCount == 0 && voteStore.stats().humanNoCount == 0, "No vote written when nothing is pending")
+
+let genericIds = ["quick-1766642400", "voice-1766642400", "manual-1", "unknown", "", "   ", "QUICK-9", "settings-1"]
+for gid in genericIds {
+    let accepted = voteStore.recordHumanVote(
+        missionId: gid,
+        attemptId: "settings-1",
+        piloesPath: ["PILOES", "Settings"],
+        intention: "Validation manuelle rapide",
+        confirmed: true,
+        masterIntentionScore: 0.60,
+        gestureConfidence: 1.0
+    )
+    check(!accepted, "Generic/synthetic missionId rejected: '\(gid)'")
+}
+check(voteStore.stats().humanYesCount == 0 && voteStore.stats().humanNoCount == 0, "Generic IDs never increment humanYesCount/humanNoCount")
+check(voteStore.stats().totalEvents == 0, "Generic IDs are never written to master_feedback.jsonl")
+check(!voteStore.recordHumanVote(missionId: "m-real", attemptId: "  ", piloesPath: ["PILOES"], intention: "x", confirmed: true, masterIntentionScore: 0.6, gestureConfidence: 1.0), "Empty attemptId rejected")
+check(voteStore.recordHumanVoteForMission(missionId: "voice-123", confirmed: true) == .rejectedUnattributed, "Explicit generic voice- missionId rejected")
+check(voteStore.stats().totalEvents == 0, "Rejected explicit generic missionId writes nothing")
+
+// A generic automatic event must not become a pending attempt either.
+voteStore.recordAutomaticOutcome(
+    missionId: "quick-42",
+    attemptId: "att-x",
+    piloesPath: ["PILOES"],
+    intention: "Synthétique",
+    textDetected: false,
+    executionSucceeded: true,
+    masterIntentionScore: 0.6,
+    gestureConfidence: 0.6
+)
+check(voteStore.latestPendingAttempt() == nil, "Generic automatic outcome never becomes a pending attempt")
+
+let outcomeAt = Date(timeIntervalSince1970: 1_766_642_400)
+voteStore.recordAutomaticOutcome(
+    missionId: "m-budget-7",
+    attemptId: "att-3",
+    piloesPath: ["PILOES", "SEMES FAMILY HOME", "Budget"],
+    intention: "Ouvrir le suivi mensuel",
+    textDetected: true,
+    executionSucceeded: true,
+    masterIntentionScore: 0.72,
+    gestureConfidence: 0.88,
+    now: outcomeAt
+)
+if let pending = voteStore.latestPendingAttempt() {
+    check(pending.missionId == "m-budget-7", "Pending attempt exposes exact missionId")
+    check(pending.attemptId == "att-3", "Pending attempt exposes exact attemptId")
+    check(pending.piloesPath == ["PILOES", "SEMES FAMILY HOME", "Budget"], "Pending attempt exposes exact piloesPath")
+    check(pending.piloesPath.joined(separator: " → ") == "PILOES → SEMES FAMILY HOME → Budget", "Pending path renders with → separators")
+    check(pending.intention == "Ouvrir le suivi mensuel", "Pending attempt exposes exact intention")
+    check(pending.masterIntentionScore == 0.72 && pending.gestureConfidence == 0.88, "Pending attempt keeps both scores separate")
+} else {
+    check(false, "Pending attempt must exist after recordAutomaticOutcome")
+}
+
+// Reload from disk restores the pending real attempt.
+let voteReloaded = MasterFeedbackStore(fileURL: voteFile)
+check(voteReloaded.latestPendingAttempt()?.missionId == "m-budget-7" && voteReloaded.latestPendingAttempt()?.attemptId == "att-3", "Pending attempt survives JSONL reload")
+
+let yesResult = voteStore.recordHumanVoteForLatestAttempt(confirmed: true)
+if case .recorded(let voted) = yesResult {
+    check(voted.missionId == "m-budget-7" && voted.attemptId == "att-3", "Quick Oui attributed to exact (missionId, attemptId)")
+} else {
+    check(false, "Quick Oui must be recorded against the pending attempt")
+}
+check(voteStore.stats().humanYesCount == 1, "Attributed Oui increments humanYesCount once")
+check(voteStore.latestPendingAttempt() == nil, "Voting clears latestPendingAttempt")
+check(voteStore.recordHumanVoteForLatestAttempt(confirmed: true) == .noPendingAttempt, "Second quick vote cannot double-vote")
+check(voteStore.recordHumanVoteForLatestAttempt(confirmed: false) == .noPendingAttempt, "Opposite quick vote cannot double-vote either")
+check(!voteStore.recordHumanVote(missionId: "m-budget-7", attemptId: "att-3", piloesPath: ["PILOES"], intention: "x", confirmed: false, masterIntentionScore: 0.6, gestureConfidence: 1.0), "Direct duplicate vote on voted attempt rejected")
+check(voteStore.stats().humanYesCount == 1 && voteStore.stats().humanNoCount == 0, "Double-voting never changes counts")
+if let written = try? String(contentsOf: voteFile, encoding: .utf8) {
+    let voteLines = written.split(whereSeparator: \.isNewline).filter { $0.contains("\"userConfirmedIntention\":") }
+    check(voteLines.count == 1 && voteLines.allSatisfy { $0.contains("\"missionId\":\"m-budget-7\"") && $0.contains("\"attemptId\":\"att-3\"") }, "Human vote lines in JSONL carry only the real (missionId, attemptId)")
+} else {
+    check(false, "Attributed vote JSONL must be readable")
+}
+let afterVoteReload = MasterFeedbackStore(fileURL: voteFile)
+check(afterVoteReload.latestPendingAttempt() == nil, "Voted attempt stays cleared after reload")
+
+// Registered active attempt + Non vote demotes that exact mission.
+let registered = voteStore.registerMissionAttempt(
+    missionId: "m-notes-2",
+    attemptId: "att-1",
+    piloesPath: ["PILOES", "Notes"],
+    intention: "Ouvrir brouillon",
+    masterIntentionScore: 0.65,
+    gestureConfidence: 0.70
+)
+check(registered?.missionId == "m-notes-2", "Active mission attempt registered")
+check(voteStore.registerMissionAttempt(missionId: "manual-5", attemptId: "a", piloesPath: ["PILOES"], intention: "x", masterIntentionScore: 0.6, gestureConfidence: 0.6) == nil, "Generic active attempt not registered")
+if case .recorded(let voted) = voteStore.recordHumanVoteForLatestAttempt(confirmed: false) {
+    check(voted.missionId == "m-notes-2" && voted.attemptId == "att-1" && voted.intention == "Ouvrir brouillon", "Quick Non attributed to registered attempt")
+} else {
+    check(false, "Quick Non must be recorded against the registered attempt")
+}
+check(voteStore.isDemoted(missionId: "m-notes-2"), "Attributed Non demotes the exact mission")
+check(voteStore.stats().humanNoCount == 1, "Attributed Non increments humanNoCount once")
+
+// Explicit real missionId targets its own latest matching attempt.
+voteStore.recordAutomaticOutcome(missionId: "m-a", attemptId: "a-1", piloesPath: ["PILOES", "A"], intention: "A", textDetected: true, executionSucceeded: true, masterIntentionScore: 0.7, gestureConfidence: 0.7)
+voteStore.recordAutomaticOutcome(missionId: "m-b", attemptId: "b-1", piloesPath: ["PILOES", "B"], intention: "B", textDetected: true, executionSucceeded: true, masterIntentionScore: 0.7, gestureConfidence: 0.7)
+if case .recorded(let voted) = voteStore.recordHumanVoteForMission(missionId: "m-a", confirmed: true) {
+    check(voted.missionId == "m-a" && voted.attemptId == "a-1", "Explicit missionId votes its own matching attempt")
+} else {
+    check(false, "Explicit missionId m-a must be recorded")
+}
+check(voteStore.recordHumanVoteForMission(missionId: "m-a", confirmed: true) == .alreadyVoted, "Explicit missionId already voted returns .alreadyVoted")
+check(voteStore.latestPendingAttempt()?.missionId == "m-b", "Unvoted newer attempt m-b remains pending")
+if case .recorded(let voted) = voteStore.recordHumanVoteForLatestAttempt(confirmed: false) {
+    check(voted.missionId == "m-b" && voted.attemptId == "b-1", "Latest quick vote goes to m-b")
+} else {
+    check(false, "Latest quick vote must reach m-b")
+}
+
+voteStore.recordAutomaticOutcome(missionId: "m-clear", attemptId: "c-1", piloesPath: ["PILOES"], intention: "C", textDetected: true, executionSucceeded: true, masterIntentionScore: 0.7, gestureConfidence: 0.7)
+check(voteStore.latestPendingAttempt()?.missionId == "m-clear", "New outcome becomes pending")
+_ = voteStore.clearWithBackup()
+check(voteStore.latestPendingAttempt() == nil, "Clear removes the pending attempt")
+
 print("M5 logic tests: \(passed) passed, \(failed) failed")
 if failed > 0 { exit(1) }

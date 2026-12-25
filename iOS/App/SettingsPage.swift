@@ -341,6 +341,7 @@ struct PiloesMvpSettingsSection: View {
     @AppStorage(ShortcutsChoice.enabledKey) private var shortcutsBridgeEnabled = true
     @AppStorage(SetOfMarkChoice.enabledKey) private var setOfMarkEnabled = true
     @State private var feedbackStats = MasterFeedbackStore.shared.stats()
+    @State private var pendingAttempt = MasterFeedbackStore.shared.latestPendingAttempt()
     @State private var confirmingClear = false
     @State private var statusNote: String?
 
@@ -390,44 +391,24 @@ struct PiloesMvpSettingsSection: View {
             .accessibilityIdentifier("flight.setOfMark")
             FlightRow(
                 title: "Feedback Master souverain",
-                note: LocalizedStringKey("Auto OK : \(feedbackStats.autoSuccessCount) · Oui : \(feedbackStats.humanYesCount) · Non : \(feedbackStats.humanNoCount) · Rétrogradées : \(feedbackStats.demotedMissionCount)"),
+                note: LocalizedStringKey("\(pendingDescription)\nAuto OK : \(feedbackStats.autoSuccessCount) · Oui : \(feedbackStats.humanYesCount) · Non : \(feedbackStats.humanNoCount) · Rétrogradées : \(feedbackStats.demotedMissionCount)"),
                 icon: "checkmark.seal.fill",
                 hue: .sky
             ) {
                 HStack(spacing: 8) {
                     Button("Oui") {
-                        let id = "quick-\(Int(Date().timeIntervalSince1970))"
-                        _ = MasterFeedbackStore.shared.recordHumanVote(
-                            missionId: id,
-                            attemptId: "settings-1",
-                            piloesPath: ["PILOES", "Settings"],
-                            intention: "Validation manuelle rapide",
-                            confirmed: true,
-                            masterIntentionScore: masterThreshold,
-                            gestureConfidence: 1.0
-                        )
-                        feedbackStats = MasterFeedbackStore.shared.stats()
-                        statusNote = "Vote Oui enregistré localement (master_feedback.jsonl)."
+                        applyVote(MasterFeedbackStore.shared.recordHumanVoteForLatestAttempt(confirmed: true), confirmed: true)
                     }
                     .buttonStyle(.borderedProminent)
                     .tint(FlightPalette.sea)
+                    .disabled(pendingAttempt == nil)
                     .accessibilityIdentifier("flight.masterFeedbackYes")
                     Button("Non") {
-                        let id = "quick-\(Int(Date().timeIntervalSince1970))"
-                        _ = MasterFeedbackStore.shared.recordHumanVote(
-                            missionId: id,
-                            attemptId: "settings-1",
-                            piloesPath: ["PILOES", "Settings"],
-                            intention: "Rejet manuel rapide",
-                            confirmed: false,
-                            masterIntentionScore: masterThreshold,
-                            gestureConfidence: 1.0
-                        )
-                        feedbackStats = MasterFeedbackStore.shared.stats()
-                        statusNote = "Vote Non enregistré — suggestion rétrogradée."
+                        applyVote(MasterFeedbackStore.shared.recordHumanVoteForLatestAttempt(confirmed: false), confirmed: false)
                     }
                     .buttonStyle(.bordered)
                     .tint(.red)
+                    .disabled(pendingAttempt == nil)
                     .accessibilityIdentifier("flight.masterFeedbackNo")
                 }
             }
@@ -446,7 +427,7 @@ struct PiloesMvpSettingsSection: View {
             .confirmationDialog("Effacer le journal Master local ?", isPresented: $confirmingClear, titleVisibility: .visible) {
                 Button("Effacer (avec sauvegarde .bak)", role: .destructive) {
                     let backedUp = MasterFeedbackStore.shared.clearWithBackup()
-                    feedbackStats = MasterFeedbackStore.shared.stats()
+                    refreshFeedback()
                     statusNote = backedUp
                         ? "Journal Master effacé (sauvegarde master_feedback.jsonl.bak)."
                         : "Journal Master effacé."
@@ -454,8 +435,38 @@ struct PiloesMvpSettingsSection: View {
             }
         }
         .onAppear {
-            feedbackStats = MasterFeedbackStore.shared.stats()
+            refreshFeedback()
         }
+    }
+
+    /// Exact mission awaiting a Oui / Non vote, or a clear "none" message.
+    private var pendingDescription: String {
+        guard let pendingAttempt else { return "Aucune mission récente en attente de vote" }
+        let path = pendingAttempt.piloesPath.joined(separator: " → ")
+        let head = path.isEmpty ? pendingAttempt.intention : "\(path) · \(pendingAttempt.intention)"
+        return "En attente de vote : \(head) · \(pendingAttempt.missionId)"
+    }
+
+    private func refreshFeedback() {
+        feedbackStats = MasterFeedbackStore.shared.stats()
+        pendingAttempt = MasterFeedbackStore.shared.latestPendingAttempt()
+    }
+
+    private func applyVote(_ result: VoteAttributionResult, confirmed: Bool) {
+        let vote = confirmed ? "Oui" : "Non"
+        switch result {
+        case .recorded(let attempt):
+            statusNote = confirmed
+                ? "Vote Oui attribué à \(attempt.missionId) (tentative \(attempt.attemptId))."
+                : "Vote Non attribué à \(attempt.missionId) (tentative \(attempt.attemptId)) — suggestion rétrogradée."
+        case .noPendingAttempt:
+            statusNote = "Aucune mission récente en attente de vote \(vote)."
+        case .alreadyVoted:
+            statusNote = "Cette mission a déjà reçu un vote Oui / Non."
+        case .rejectedUnattributed:
+            statusNote = "Vote ignoré : identifiant de mission non attribuable."
+        }
+        refreshFeedback()
     }
 }
 
