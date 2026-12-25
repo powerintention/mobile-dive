@@ -103,7 +103,7 @@ enum PhoneMove: Equatable {
 
     /// Shared diacritic- and case-insensitive normalization used by both 0-token instant commands and TrajectoryStore.
     static func normalize(_ text: String) -> String {
-        commandTokens(text).folded.joined(separator: " ")
+        VoiceText.normalize(text)
     }
 
     /// Diacritic- and case-insensitive normalization for 0-token voice matching (EN / FR / ES).

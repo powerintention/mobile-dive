@@ -175,7 +175,7 @@ import Foundation
         let words = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard active, !words.isEmpty, words.utf8.count <= 4000 else { return false }
         quietAt = now
-        if !instantly(words), !replayLearned(words) {
+        if !handleMacroCommand(words), !replayMacro(words), !instantly(words), !replayLearned(words) {
             begin(words, gate: Gate(open: true))
         }
         return true
@@ -211,7 +211,7 @@ import Foundation
             } else {
                 quick = ""
                 early?.gate.shut(); early = nil
-                if !instantly(words), !replayLearned(words) { line.moved(); begin(words, gate: Gate(open: true)) }
+                if !handleMacroCommand(words), !replayMacro(words), !instantly(words), !replayLearned(words) { line.moved(); begin(words, gate: Gate(open: true)) }
             }
         } else if work == nil || early != nil, Self.plain(early?.words ?? "") != Self.plain(words) {
             // Still talking: what was started for half a sentence is dropped.
@@ -277,6 +277,10 @@ import Foundation
         work = Task { [weak self] in
             await before?.value
             guard let self, !Task.isCancelled else { return }
+            guard await confirmIfSensitive(words) else {
+                if !Task.isCancelled { workedAt = now; work = nil }
+                return
+            }
             let ok = await deliver([gesture])
             timings.append(String(format: "instant %@ %.2fs after the voice, took %.2fs", ok ? "done" : "failed", started - quietAt, now - started))
             if ok {
@@ -296,7 +300,13 @@ import Foundation
         guard TrajectoryChoice.enabled, !line.waiting else { return false }
         let beforeImage = capture?.latestFrame
         let beforeFP = beforeImage.map { FrameDelta.fingerprint($0) }
+        guard TrajectoryStore.shared.storageOK else { counters["trajectory-suspended", default: 0] += 1; return false }
         guard let entry = TrajectoryStore.shared.match(utterance: words, screenHash: beforeFP?.hash) else { return false }
+        // Two verified trajectories that would do different things: let the model decide.
+        guard !TrajectoryStore.shared.learnedAmbiguity(utterance: words, screenHash: beforeFP?.hash) else {
+            counters["trajectory-ambiguous", default: 0] += 1
+            return false
+        }
         let gestures: [Gesture]
         switch entry.action.toPhoneMove() {
         case .tap(let x, let y): gestures = [.tap(x, y)]
@@ -312,6 +322,10 @@ import Foundation
         work = Task { [weak self] in
             await before?.value
             guard let self, !Task.isCancelled else { return }
+            guard await confirmIfSensitive(words) else {
+                if !Task.isCancelled { workedAt = now; work = nil }
+                return
+            }
             let movedAt = now
             let ok = await deliver(gestures)
             if ok {
@@ -343,6 +357,182 @@ import Foundation
         return true
     }
 
+    // MARK: Sensitive actions ("le bot prépare, l'humain décide")
+
+    private var confirmedRequests = Set<String>()
+
+    private var languageCode: String { String(VoiceLanguage.current.rawValue.prefix(2)) }
+
+    /// Asks the owner before a sensitive intent (send, post, buy/pay, install, delete) is carried out.
+    /// Returns false when the owner refuses or does not answer: nothing is sent.
+    private func confirmIfSensitive(_ words: String, step: Step? = nil) async -> Bool {
+        guard let kind = SafetyGate.confirmationNeeded(enabled: SafetyChoice.enabled, utterance: words,
+                                                       actionName: step?.name, arguments: step?.arguments) else { return true }
+        if confirmedRequests.contains(words) { return true }
+        counters["sensitive-asked", default: 0] += 1
+        let allowed = await consent(SafetyGate.question(kind, utterance: words, language: languageCode))
+        if allowed { confirmedRequests.insert(words); counters["sensitive-confirmed", default: 0] += 1 }
+        else {
+            counters["sensitive-refused", default: 0] += 1
+            tell(languageCode == "fr" ? "D’accord, je ne fais rien." : languageCode == "es" ? "De acuerdo, no hago nada." : "OK, I won't do it.")
+        }
+        return allowed && !Task.isCancelled
+    }
+
+    private func sensitiveRefusal(words: String, step: Step) async -> String? {
+        guard SafetyGate.confirmationNeeded(enabled: SafetyChoice.enabled, utterance: words, actionName: step.name, arguments: step.arguments) != nil else { return nil }
+        return await confirmIfSensitive(words, step: step) ? nil : "The owner did not confirm this sensitive action. Don't do it."
+    }
+
+    // MARK: Named macros ("Regarde-moi faire")
+
+    /// Handles teaching / finishing / forgetting a named macro. True when the sentence was a macro command.
+    private func handleMacroCommand(_ words: String) -> Bool {
+        guard TrajectoryChoice.enabled, !line.waiting, let command = MacroVoice.parse(words) else { return false }
+        let store = TrajectoryStore.shared
+        let language = VoiceLanguage.current.rawValue
+        let reply: String
+        switch command {
+        case .teach(let name):
+            if let saved = store.beginTeaching(name, language: language) {
+                reply = "Macro « \(saved.displayName) » enregistrée (\(saved.steps.count) geste\(saved.steps.count > 1 ? "s" : ""))."
+            } else if case .teach = command, store.lastDemonstration() == nil || name.isEmpty && store.armedMacroName == nil {
+                reply = "Je regarde. Fais la suite d’actions, puis dis « c’est bon »."
+            } else {
+                reply = "Je regarde. Fais la suite d’actions, puis dis « c’est bon »."
+            }
+        case .finishTeaching:
+            guard store.armedMacroName != nil else { return false }
+            if let saved = store.finishTeaching(language: language) {
+                reply = "Macro « \(saved.displayName) » enregistrée (\(saved.steps.count) geste\(saved.steps.count > 1 ? "s" : ""))."
+            } else {
+                reply = "Je n’ai vu aucune action à enregistrer."
+            }
+        case .cancelTeaching:
+            guard store.armedMacroName != nil else { return false }
+            store.cancelTeaching()
+            reply = "Enregistrement de la macro annulé."
+        case .forget(let name):
+            guard store.forgetMacro(name: name) else { return false }
+            reply = "Macro « \(name) » oubliée."
+        case .run:
+            return false
+        }
+        counters["macro-command", default: 0] += 1
+        cancelActiveGesture()
+        work?.cancel()
+        tell(reply)
+        history.append(["role": "user", "content": "The owner says: " + words])
+        history.append(["role": "assistant", "content": reply])
+        return true
+    }
+
+    private func finishDemonstration(_ steps: [ChainGesture], hash: String, broken: Bool) {
+        guard !broken, !steps.isEmpty else { return }
+        let store = TrajectoryStore.shared
+        store.rememberDemonstration(steps, screenHashBefore: hash, language: VoiceLanguage.current.rawValue)
+        if store.armedMacroName != nil { store.appendDemonstrated(steps, screenHashBefore: hash) }
+    }
+
+    /// Replays a named macro (1 to 5 gestures) in 0 tokens through the bounded ReplayChain,
+    /// verifying the visual delta after every step and aborting on any doubt.
+    private func replayMacro(_ words: String) -> Bool {
+        guard TrajectoryChoice.enabled, !line.waiting else { return false }
+        let store = TrajectoryStore.shared
+        var name = VoiceText.normalize(words)
+        if case .run(let explicit)? = MacroVoice.parse(words) { name = explicit }
+        let beforeImage = capture?.latestFrame
+        let beforeFP = beforeImage.map { FrameDelta.fingerprint($0) }
+        let macro: TrajectoryMacro
+        switch store.lookupMacro(name: name, screenHash: beforeFP?.hash) {
+        case .found(let found): macro = found
+        case .none: return false
+        case .ambiguous, .storageError, .expired:
+            counters["macro-refused", default: 0] += 1
+            return false
+        }
+        guard let savedAt = ReplayPolicy.parseISO(macro.timestamp),
+              var chain = ReplayChain(macro.steps, savedAt: savedAt, ttl: ReplayPolicy.ttl) else { return false }
+        let started = now
+        let startView = view
+        cancelActiveGesture()
+        work?.cancel()
+        let before = work
+        work = Task { [weak self] in
+            await before?.value
+            guard let self, !Task.isCancelled else { return }
+            guard await confirmIfSensitive(words) else {
+                if !Task.isCancelled { workedAt = now; work = nil }
+                return
+            }
+            var previousFP = beforeFP
+            var abort: ChainAbort?
+            while !chain.completed, !chain.stopped {
+                if Task.isCancelled || !alive { chain.stop(Task.isCancelled ? .interrupted : .permissionWithdrawn); break }
+                let image = capture?.latestFrame
+                let fp = image.map { FrameDelta.fingerprint($0) }
+                let size = SurfaceSize(width: Double(image?.width ?? 0), height: Double(image?.height ?? 0))
+                let observation = ChainObservation(surface: String(view), screenHash: fp?.hash ?? "", size: size,
+                                                   tick: ProcessInfo.processInfo.systemUptime,
+                                                   permitted: alive && perform != nil,
+                                                   storageOK: store.storageOK)
+                var proposed: ChainProposal?
+                switch chain.next(observation) {
+                case .success(let p): proposed = p
+                case .failure(let why): abort = why
+                }
+                guard let proposal = proposed else { break }
+                guard let gesture = proposal.gesture.deviceGesture(), proposal.gesture.fitsCurrentSurface(size) else {
+                    chain.stop(.invalidStep); abort = .invalidStep; break
+                }
+                let movedAt = now
+                let ok = await deliver([gesture])
+                let jumped = gesture.navigation
+                if ok { await settle(since: movedAt, least: jumped ? 0.25 : 0.15, most: jumped ? 1.4 : 0.85, rest: 0.12) }
+                let afterImage = capture?.latestFrame
+                let afterFP = afterImage.map { FrameDelta.fingerprint($0) }
+                let delta: DeltaResult
+                if ok, let previousFP, let afterFP { delta = FrameDelta.compare(previousFP, afterFP) }
+                else { delta = .unchanged }
+                // A navigation step may legitimately change the view; any other view change is a surface change.
+                let surface = jumped || view == startView ? String(startView) : String(view)
+                let after = ChainObservation(surface: surface, screenHash: afterFP?.hash ?? "",
+                                             size: SurfaceSize(width: Double(afterImage?.width ?? 0), height: Double(afterImage?.height ?? 0)),
+                                             tick: ProcessInfo.processInfo.systemUptime,
+                                             permitted: alive && perform != nil,
+                                             storageOK: store.storageOK,
+                                             interrupted: Task.isCancelled || !ok)
+                if case .failure(let why) = chain.check(after, visualChanged: delta.changed, interrupted: Task.isCancelled || !ok) {
+                    abort = why
+                    break
+                }
+                previousFP = afterFP
+            }
+            guard !Task.isCancelled else { return }
+            if chain.completed {
+                store.recordMacroOutcome(id: macro.id, success: true)
+                counters["macro-replay", default: 0] += 1
+                timings.append(String(format: "macro %@ replayed %d steps in 0 tokens, %.2fs", macro.displayName, chain.finishedSteps, now - started))
+                history.append(["role": "user", "content": "The owner says: " + words + "\n(Mobile Dive replayed the saved macro in 0 tokens.)"])
+                history.append(["role": "assistant", "content": "OK."])
+                onStep?(.success)
+            } else {
+                let why = abort ?? chain.abortReason ?? .interrupted
+                counters["macro-abort-" + why.rawValue, default: 0] += 1
+                timings.append("macro \(macro.displayName) aborted: \(why.rawValue) after \(chain.finishedSteps) step(s)")
+                if chain.finishedSteps == 0, why != .interrupted {
+                    await serve(words, gate: Gate(open: true))
+                } else {
+                    store.recordMacroOutcome(id: macro.id, success: false)
+                    onStep?(.failed)
+                }
+            }
+            if !Task.isCancelled { workedAt = now; work = nil }
+        }
+        _ = chain
+        return true
+    }
+
     // MARK: Working
 
     private struct Step { var id = ""; var name = ""; var arguments = ""; var done = false }
@@ -363,6 +553,10 @@ import Foundation
         var talked = false
         var actedAt: Double?, restarts = 0
         var lastDelta: DeltaResult?
+        var demoSteps = [ChainGesture]()
+        var demoHash = ""
+        var demoBroken = false
+        defer { finishDemonstration(demoSteps, hash: demoHash, broken: demoBroken) }
         for turn in 0..<50 {
             guard active, !Task.isCancelled else { return }
             // After one start-over the screen has to rest, or a long animation
@@ -488,6 +682,22 @@ import Foundation
                         )
                     }
                 }
+                // Demonstration for named macros: every successful, visually verified replayable step, in order.
+                if delta.changed, !demoBroken {
+                    for (step, outcome) in zip(steps, outcomes) where outcome.ok && TrajectoryAction.isReplayable(name: step.name) {
+                        let args = step.arguments.isEmpty ? "{}" : step.arguments
+                        let size = shown?.size ?? (1000, 1000)
+                        let action = TrajectoryAction(name: step.name, arguments: args, pixels: hands.pixels, width: size.0, height: size.1,
+                                                      screenIndependent: TrajectoryAction.isScreenIndependent(name: step.name, arguments: args))
+                        let gestures = action.chainGestures()
+                        if gestures.isEmpty { continue }
+                        if demoSteps.isEmpty { demoHash = beforeFP.hash }
+                        if demoSteps.count + gestures.count > ReplayChain.stepRange.upperBound { demoBroken = true; break }
+                        demoSteps.append(contentsOf: gestures)
+                    }
+                } else if moved > 0, !delta.changed {
+                    demoBroken = true
+                }
             }
             if patience > 0 { await change(within: patience) }
             actedAt = moved > 0 ? moved : nil
@@ -514,7 +724,13 @@ import Foundation
         let known = ["tap", "press_and_hold", "scroll", "type_text", "open_app", "press", "drag", "wait", "reply", "confirm", "hang_up", "ignore"].contains(step.name)
         counters[known ? step.name : "other", default: 0] += 1
         func outcome(_ ok: Bool, _ note: String = "") -> Outcome { Outcome(step: step, ok: ok, note: note) }
-        switch PhoneMove.read(step.name, step.arguments.isEmpty ? "{}" : step.arguments, size: hands.pixels ? shown?.size ?? (1000, 1000) : (1000, 1000)) {
+        let move = PhoneMove.read(step.name, step.arguments.isEmpty ? "{}" : step.arguments, size: hands.pixels ? shown?.size ?? (1000, 1000) : (1000, 1000))
+        switch move {
+        case .tap, .hold, .taps, .gestures:
+            if let refusal = await sensitiveRefusal(words: words, step: step) { return outcome(false, refusal) }
+        default: break
+        }
+        switch move {
         case .refused(let why): return outcome(false, why)
         case .ignore: over = true; ignored = true; return outcome(true)
         case .reply(let text):

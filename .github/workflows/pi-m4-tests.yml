@@ -1,0 +1,33 @@
+name: M4 logic tests (Swift 6, Linux)
+on:
+  push:
+    branches: [feat/m4-trajectories-delta]
+permissions:
+  contents: read
+jobs:
+  m4-logic:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Compile and run the portable M4 logic under Swift 6
+        run: |
+          swift --version
+          swiftc -swift-version 6 -warnings-as-errors \
+            iOS/App/TrajectoryCore.swift iOS/App/FrameDelta.swift iOS/App/TrajectoryStore.swift \
+            Tests/M4Logic/main.swift -o "$RUNNER_TEMP/m4-logic"
+          "$RUNNER_TEMP/m4-logic"
+      - name: Check preserved M1-M4 build guarantees
+        run: |
+          grep -q 'TARGETED_DEVICE_FAMILY: "1,2"' iOS/project.yml
+          grep -q 'DIVE_EXTERNAL_VPN' iOS/project.yml
+          grep -q 'NSAllowsLocalNetworking: true' iOS/project.yml
+          test ! -d iOS/Controls || echo "Controls sources present (not embedded as appex by project.yml)"
+          for symbol in LocalEars VoiceChoice LocalEndpoint FrameDelta TrajectoryStore ReplayChain SafetyGate MacroVoice; do
+            grep -rq "$symbol" iOS/App || { echo "missing $symbol"; exit 1; }
+          done
+          grep -q 'maxHold=3.0' iOS/App/Channel.swift
+          grep -q 'maxDrag=0.65' iOS/App/Channel.swift
+          echo "M1-M4 guarantees present"

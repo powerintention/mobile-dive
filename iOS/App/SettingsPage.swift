@@ -255,6 +255,7 @@ private struct SettingsVoice: View {
 /// Local sovereign trajectory memory & 0-token replay controls.
 struct TrajectorySettingsSection: View {
     @AppStorage(TrajectoryChoice.enabledKey) private var replayEnabled = true
+    @AppStorage(SafetyChoice.enabledKey) private var sensitiveConfirm = true
     @State private var stats = TrajectoryStore.shared.stats()
     @State private var confirmingClear = false
     @State private var clearedNote: String?
@@ -272,6 +273,25 @@ struct TrajectorySettingsSection: View {
                 on: $replayEnabled
             )
             .accessibilityIdentifier("flight.trajectoryReplay")
+            Switch(
+                title: "Confirmation des actions sensibles",
+                note: "Demander votre accord avant d’envoyer, publier, acheter/payer, installer ou supprimer (FR/ES/EN)",
+                icon: "hand.raised.fill",
+                hue: .rose,
+                on: $sensitiveConfirm
+            )
+            .accessibilityIdentifier("flight.sensitiveConfirm")
+            FlightRow(
+                title: "Macros vocales nommées",
+                note: "« Regarde-moi faire <nom> », puis « c’est bon » · rejouées en 0 token par leur nom (1 à 5 gestes)",
+                icon: "wand.and.stars",
+                hue: .lilac
+            ) {
+                Text("\(TrajectoryStore.shared.macroCount)")
+                    .font(.subheadline.weight(.medium).monospacedDigit())
+                    .foregroundStyle(FlightPalette.detail)
+            }
+            .accessibilityIdentifier("flight.macroCount")
             FlightRow(
                 title: "Trajectoires mémorisées",
                 note: LocalizedStringKey("\(stats.totalCount) mémorisées · \(stats.verifiedCount) vérifiées"),
