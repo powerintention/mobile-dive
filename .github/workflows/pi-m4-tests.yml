@@ -24,8 +24,11 @@ jobs:
           grep -q 'TARGETED_DEVICE_FAMILY: "1,2"' iOS/project.yml
           grep -q 'DIVE_EXTERNAL_VPN' iOS/project.yml
           grep -q 'NSAllowsLocalNetworking: true' iOS/project.yml
-          test ! -d iOS/Controls || echo "Controls sources present (not embedded as appex by project.yml)"
-          for symbol in LocalEars VoiceChoice LocalEndpoint FrameDelta TrajectoryStore ReplayChain SafetyGate MacroVoice; do
+          if grep -q 'appex' iOS/project.yml; then echo "unexpected appex in project.yml"; exit 1; fi
+          for f in LocalEars VoiceChoice FrameDelta TrajectoryStore TrajectoryCore; do
+            test -f "iOS/App/$f.swift" || { echo "missing iOS/App/$f.swift"; exit 1; }
+          done
+          for symbol in LocalEars LocalEndpoint FrameDelta TrajectoryStore ReplayChain SafetyGate MacroVoice; do
             grep -rq "$symbol" iOS/App || { echo "missing $symbol"; exit 1; }
           done
           grep -q 'maxHold=3.0' iOS/App/Channel.swift
