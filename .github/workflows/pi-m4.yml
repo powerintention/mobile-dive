@@ -1,0 +1,15 @@
+name: M4 local trajectory checks
+on:
+  push:
+    branches: [feat/m4-pi-trajectories]
+permissions:
+  contents: read
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: swift --version && swiftc -swift-version 6 -O M4/Trajectory.swift M4/main.swift -o "$RUNNER_TEMP/m4" && "$RUNNER_TEMP/m4"
