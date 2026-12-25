@@ -105,7 +105,7 @@ struct PilotCursor {
         guard let kind = body["type"] as? String,
               number(body["count"] ?? 1) == 1, number(body["clicks"] ?? 1) == 1 else { throw Invalid.unsupported }
         let modifiers = try Shortcut.modifiers(body["modifiers"])
-        if let contact, now - contact.began > 6 { throw Invalid.order }
+        if let contact, now - contact.began > Gesture.maxHold { throw Invalid.order }
         guard contact == nil || ["computer.move", "computer.release", "computer.inspect",
                                  "computer.sleep", "computer.wait"].contains(kind) else { throw Invalid.order }
         if kind == "computer.hotkey" || kind == "computer.press" {
@@ -165,7 +165,7 @@ struct PilotCursor {
             let end = try position(body, relativeTo: point)
             self.contact = nil
             self.point = end
-            if start.start == end { return .action(.hold(end, min(5, max(Gesture.press, now - start.began)))) }
+            if start.start == end { return .action(.hold(end, min(Gesture.maxHold, max(Gesture.press, now - start.began)))) }
             return .action(Self.swipe(start.start, end, min(0.55, max(0.18, now - start.began))))
         case "computer.scroll":
             let dx = number(body["dx"] ?? body["delta_x"]) ?? 0

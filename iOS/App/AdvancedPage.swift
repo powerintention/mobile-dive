@@ -19,6 +19,7 @@ struct AdvancedPage: View {
                 Switch(title: "Start before I finish", note: "Opens apps as you name them", icon: "bolt.fill", hue: .lilac, on: $setup.eager)
                 Switch(title: "Instant commands", note: "Such as “Open Maps”, “Ouvre Plans”, “Abre Mapas” (EN/FR/ES)", icon: "forward.fill", hue: .sky, on: $setup.instant)
             }
+            TrajectorySettingsSection()
             FlightSection(title: "Extra instructions") {
                 Words(text: $setup.tuning.words.words, prompt: "Always use metric units.", id: "ai.words")
             }

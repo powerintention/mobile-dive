@@ -44,7 +44,7 @@ enum PhoneMove: Equatable {
             return .taps([CGPoint(x: x, y: y)] + rest.compactMap { $0 })
         case "press_and_hold":
             guard let x = part("x"), let y = part("y") else { return .refused("x and y must be on the picture.") }
-            return .hold(x, y, min(max((body["seconds"] as? NSNumber)?.doubleValue ?? 0, Gesture.press), 5))
+            return .hold(x, y, min(max((body["seconds"] as? NSNumber)?.doubleValue ?? 0, Gesture.press), Gesture.maxHold))
         case "scroll":
             let far: Double
             switch text("amount") {
@@ -99,6 +99,11 @@ enum PhoneMove: Equatable {
         case "ignore": return .ignore
         default: return .refused("There is no such tool.")
         }
+    }
+
+    /// Shared diacritic- and case-insensitive normalization used by both 0-token instant commands and TrajectoryStore.
+    static func normalize(_ text: String) -> String {
+        commandTokens(text).folded.joined(separator: " ")
     }
 
     /// Diacritic- and case-insensitive normalization for 0-token voice matching (EN / FR / ES).

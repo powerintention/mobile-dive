@@ -63,6 +63,7 @@ struct SettingsPage: View {
                     action: AppSettings.notifications)
             }
             SettingsVoice(changed: voiceChanged)
+            TrajectorySettingsSection()
             FlightSection {
                 KeyboardChoice()
                 DisclosureGroup { Text(ActionButton.steps) } label: {
@@ -248,6 +249,67 @@ private struct SettingsVoice: View {
         }
         .onChange(of: ears) { _, _ in changed() }
         .onChange(of: language) { _, _ in changed() }
+    }
+}
+
+/// Local sovereign trajectory memory & 0-token replay controls.
+struct TrajectorySettingsSection: View {
+    @AppStorage(TrajectoryChoice.enabledKey) private var replayEnabled = true
+    @State private var stats = TrajectoryStore.shared.stats()
+    @State private var confirmingClear = false
+    @State private var clearedNote: String?
+
+    var body: some View {
+        FlightSection(
+            title: "Trajectoires locales (0 token)",
+            footer: LocalizedStringKey(clearedNote ?? "Stockage 100 % local (trajectories.jsonl), indépendant du modèle LLM. Les gestes vérifiés se rejouent en 0 token avec repli automatique sur le modèle si l’écran ne change pas.")
+        ) {
+            Switch(
+                title: "Rejeu 0-token appris (trajectoires locales)",
+                note: "Rejouer les gestes vérifiés sans appeler le LLM",
+                icon: "arrow.trianglehead.2.clockwise",
+                hue: .mint,
+                on: $replayEnabled
+            )
+            .accessibilityIdentifier("flight.trajectoryReplay")
+            FlightRow(
+                title: "Trajectoires mémorisées",
+                note: LocalizedStringKey("\(stats.totalCount) mémorisées · \(stats.verifiedCount) vérifiées"),
+                icon: "tray.full.fill",
+                hue: .sky
+            ) {
+                Text("\(stats.verifiedCount)/\(stats.totalCount)")
+                    .font(.subheadline.weight(.medium).monospacedDigit())
+                    .foregroundStyle(FlightPalette.detail)
+            }
+            .accessibilityIdentifier("flight.trajectoryStats")
+            Button { confirmingClear = true } label: {
+                FlightRow(
+                    title: "Effacer les trajectoires",
+                    note: stats.hasBackup ? "Crée une sauvegarde trajectories.jsonl.bak" : "Sauvegarde de secours dans trajectories.jsonl.bak",
+                    icon: "trash.fill",
+                    hue: .rose
+                )
+            }
+            .buttonStyle(RowButton())
+            .disabled(stats.totalCount == 0)
+            .opacity(stats.totalCount == 0 ? 0.5 : 1)
+            .accessibilityIdentifier("flight.trajectoryClear")
+            .confirmationDialog("Effacer les trajectoires locales ?", isPresented: $confirmingClear, titleVisibility: .visible) {
+                Button("Effacer (avec sauvegarde .bak)", role: .destructive) {
+                    let backedUp = TrajectoryStore.shared.clearWithBackup()
+                    stats = TrajectoryStore.shared.stats()
+                    clearedNote = backedUp
+                        ? "Trajectoires effacées. Sauvegarde de secours enregistrée dans trajectories.jsonl.bak."
+                        : "Trajectoires effacées."
+                }
+            } message: {
+                Text("Une copie de secours sera conservée dans Application Support/MobileDive/trajectories.jsonl.bak.")
+            }
+        }
+        .onAppear {
+            stats = TrajectoryStore.shared.stats()
+        }
     }
 }
 

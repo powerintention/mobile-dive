@@ -72,6 +72,9 @@ enum Gesture:Codable, Equatable {
     case home, spotlight, switcher, open(String)
     /// Long enough for iOS to open a menu.
     static let press=0.9
+    /// Hard safety bounds on long gestures so a model or cancellation can never stick a touch.
+    static let minHold=0.5, maxHold=3.0
+    static let minDrag=0.15, maxDrag=0.65
     var navigation:Bool {
         switch self {case .home,.spotlight,.switcher,.open:return true;default:return false}
     }
@@ -98,15 +101,23 @@ enum Gesture:Codable, Equatable {
     /// its own way Home, or to the app before. Start just above it.
     var staying:Gesture {
         let edge=0.955
-        guard case let .drag(x,y,u,v,d)=self,y>edge,x != u || v<edge else {return self}
-        return .drag(x,edge,u,min(v,edge),d)
+        switch self {
+        case let .hold(x,y,d):
+            return .hold(x,y,min(max(d,Self.minHold),Self.maxHold))
+        case let .drag(x,y,u,v,d):
+            let clamped=min(max(d,Self.minDrag),Self.maxDrag)
+            if y>edge,x != u || v<edge { return .drag(x,edge,u,min(v,edge),clamped) }
+            return .drag(x,y,u,v,clamped)
+        default:
+            return self
+        }
     }
     var valid:Bool {
         func good(_ x:Double,_ y:Double)->Bool {x.isFinite && y.isFinite && x>=0 && x<1 && y>=0 && y<1}
         switch self {
         case let .tap(x,y):return good(x,y)
-        case let .hold(x,y,d):return good(x,y) && (0.5...5).contains(d)
-        case let .drag(x,y,u,v,d):return good(x,y) && good(u,v) && (0.15...0.65).contains(d) && (x != u || y != v)
+        case let .hold(x,y,d):return good(x,y) && (Self.minHold...Self.maxHold).contains(d)
+        case let .drag(x,y,u,v,d):return good(x,y) && good(u,v) && (Self.minDrag...Self.maxDrag).contains(d) && (x != u || y != v)
         case .text(let s):return !LaunchName.reserved(s) && (1...128).contains(s.utf8.count) && !s.unicodeScalars.contains{CharacterSet.controlCharacters.contains($0)}
         case .open(let name):return LaunchName.valid(name)
         case .home,.spotlight,.switcher,.enter,.erase:return true

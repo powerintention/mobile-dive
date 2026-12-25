@@ -200,24 +200,29 @@ final class FlightDriver:@unchecked Sendable {
     /// Sends one gesture at once. The session follows the foreground app beside
     /// this and refuses commands meant for a previous one. Never sent twice.
     func issue(_ input:Gesture,app:String?=nil,before:TimeInterval)async ->Delivery {
+        guard !Task.isCancelled else {return .changed}
         let layout = TypingLayout.current
         guard FlightPolicy.supports(input, layout: layout) else {return .changed}
-        return await serial { [self] in
-            guard !stopped,let d=link.device,ProcessInfo.processInfo.systemUptime<before else {return .changed}
-            let p:UnsafeMutablePointer<CChar>?
-            switch input.staying {
-            case .open:
-                guard let app else {return .changed}
-                p=rr_device_activate(d,app)
-            case let .tap(x,y):
-                let at=spot(CGPoint(x:x,y:y))
-                p=rr_device_tap(d,at.x,at.y)
-            case let .hold(x,y,t):
-                let at=spot(CGPoint(x:x,y:y))
-                p=rr_device_swipe(d,at.x,at.y,at.x,at.y,UInt32(t*1000))
-            case let .drag(x,y,a,b,t):
-                let from=spot(CGPoint(x:x,y:y)),to=spot(CGPoint(x:a,y:b))
-                p=rr_device_swipe(d,from.x,from.y,to.x,to.y,UInt32(t*1000))
+        let aborted = CancelFlag()
+        return await withTaskCancellationHandler {
+            await serial { [self] in
+                guard !stopped,!aborted.isCancelled,let d=link.device,ProcessInfo.processInfo.systemUptime<before else {return .changed}
+                let p:UnsafeMutablePointer<CChar>?
+                switch input.staying {
+                case .open:
+                    guard let app else {return .changed}
+                    p=rr_device_activate(d,app)
+                case let .tap(x,y):
+                    let at=spot(CGPoint(x:x,y:y))
+                    p=rr_device_tap(d,at.x,at.y)
+                case let .hold(x,y,t):
+                    let at=spot(CGPoint(x:x,y:y))
+                    let clamped=min(max(t,Gesture.minHold),Gesture.maxHold)
+                    p=rr_device_swipe(d,at.x,at.y,at.x,at.y,UInt32(clamped*1000))
+                case let .drag(x,y,a,b,t):
+                    let from=spot(CGPoint(x:x,y:y)),to=spot(CGPoint(x:a,y:b))
+                    let clamped=min(max(t,Gesture.minDrag),Gesture.maxDrag)
+                    p=rr_device_swipe(d,from.x,from.y,to.x,to.y,UInt32(clamped*1000))
             case let .text(text):
                 guard let strokes = layout.strokes(for: text) else { return .changed }
                 p = strokes.withUnsafeBufferPointer { rr_device_type_layout(d, $0.baseAddress, $0.count) }
@@ -227,7 +232,18 @@ final class FlightDriver:@unchecked Sendable {
             case .spotlight:p=rr_device_button(d,"spotlight")
             case .switcher:p=rr_device_button(d,"appswitcher")
             }
-            return TapReceipt.consume(p){rr_string_free($0)} == .accepted ? .sent : .uncertain
+                return TapReceipt.consume(p){rr_string_free($0)} == .accepted ? .sent : .uncertain
+            }
+        } onCancel: {
+            aborted.cancel()
         }
     }
+}
+
+/// Thread-safe per-gesture cancellation flag so a cancelled Task never dispatches a queued touch.
+private final class CancelFlag: @unchecked Sendable {
+    private let lock = NSLock()
+    private var cancelled = false
+    var isCancelled: Bool { lock.withLock { cancelled } }
+    func cancel() { lock.withLock { cancelled = true } }
 }

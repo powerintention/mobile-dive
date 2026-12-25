@@ -68,6 +68,8 @@ import Foundation
     private var firsts = [Double](), paces = [Double](), answers = 0, requests = 0
     /// An app its owner named while still talking.
     private var ahead: (app: String, done: Task<Bool, Never>)?
+    /// Currently running gesture delivery task, cancelled on stop or voice interruption.
+    private var gestureTask: Task<Bool, Never>?
 
     // MARK: Line
 
@@ -138,9 +140,15 @@ import Foundation
         }
     }
 
+    private func cancelActiveGesture() {
+        gestureTask?.cancel(); gestureTask = nil
+        ahead?.done.cancel(); ahead = nil
+    }
+
     func close() {
         active = false
         microphone.stop()
+        cancelActiveGesture()
         pump?.cancel(); pump = nil
         work?.cancel(); work = nil
         early?.gate.shut(); early = nil
@@ -167,7 +175,9 @@ import Foundation
         let words = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard active, !words.isEmpty, words.utf8.count <= 4000 else { return false }
         quietAt = now
-        begin(words, gate: Gate(open: true))
+        if !instantly(words), !replayLearned(words) {
+            begin(words, gate: Gate(open: true))
+        }
         return true
     }
     func answer(_ id: UUID, _ yes: Bool) {
@@ -201,7 +211,7 @@ import Foundation
             } else {
                 quick = ""
                 early?.gate.shut(); early = nil
-                if !instantly(words) { line.moved(); begin(words, gate: Gate(open: true)) }
+                if !instantly(words), !replayLearned(words) { line.moved(); begin(words, gate: Gate(open: true)) }
             }
         } else if work == nil || early != nil, Self.plain(early?.words ?? "") != Self.plain(words) {
             // Still talking: what was started for half a sentence is dropped.
@@ -230,6 +240,7 @@ import Foundation
 
     private func begin(_ words: String, gate: Gate, keep: Bool = false) {
         if !keep { early = nil }
+        cancelActiveGesture()
         work?.cancel()
         let before = work
         work = Task { [weak self] in
@@ -260,6 +271,7 @@ import Foundation
         guard setup.instant, !line.waiting, let gesture = PhoneMove.instant(words) else { return false }
         counters["instant", default: 0] += 1
         let started = now
+        cancelActiveGesture()
         work?.cancel()
         let before = work
         work = Task { [weak self] in
@@ -277,6 +289,59 @@ import Foundation
         return true
     }
     private var quick = ""
+
+    /// Replays a locally verified trajectory in 0 tokens before calling any LLM.
+    /// Verifies post-gesture visual delta and falls back cleanly to the LLM on failure.
+    private func replayLearned(_ words: String) -> Bool {
+        guard TrajectoryChoice.enabled, !line.waiting else { return false }
+        let beforeImage = capture?.latestFrame
+        let beforeFP = beforeImage.map { FrameDelta.fingerprint($0) }
+        guard let entry = TrajectoryStore.shared.match(utterance: words, screenHash: beforeFP?.hash) else { return false }
+        let gestures: [Gesture]
+        switch entry.action.toPhoneMove() {
+        case .tap(let x, let y): gestures = [.tap(x, y)]
+        case .hold(let x, let y, let seconds): gestures = [.hold(x, y, seconds)]
+        case .taps(let points): gestures = points.map { .tap($0.x, $0.y) }
+        case .gestures(let list) where !list.isEmpty: gestures = list
+        default: return false
+        }
+        let started = now
+        cancelActiveGesture()
+        work?.cancel()
+        let before = work
+        work = Task { [weak self] in
+            await before?.value
+            guard let self, !Task.isCancelled else { return }
+            let movedAt = now
+            let ok = await deliver(gestures)
+            if ok {
+                let jumped = gestures.contains(where: \.navigation)
+                await settle(since: movedAt, least: jumped ? 0.25 : 0.15, most: jumped ? 1.4 : 0.85, rest: 0.12)
+            }
+            guard !Task.isCancelled else { return }
+            let delta: DeltaResult
+            if ok, let beforeFP, let afterImage = capture?.latestFrame {
+                let afterFP = await Task.detached(priority: .userInitiated) { FrameDelta.fingerprint(afterImage) }.value
+                delta = FrameDelta.compare(beforeFP, afterFP)
+            } else {
+                delta = DeltaResult(changed: false, score: 0, beforeHash: beforeFP?.hash ?? "", afterHash: "")
+            }
+            TrajectoryStore.shared.recordReplayOutcome(id: entry.id, delta: delta)
+            timings.append(String(format: "trajectory %@ %.2fs after voice (delta=%.3f)",
+                                  ok && delta.changed ? "replayed" : "fallback", now - started, delta.score))
+            if ok && delta.changed {
+                counters["trajectory-replay", default: 0] += 1
+                history.append(["role": "user", "content": "The owner says: " + words + "\n(Mobile Dive replayed a verified local trajectory in 0 tokens.)"])
+                history.append(["role": "assistant", "content": "OK."])
+                onStep?(.success)
+            } else if !Task.isCancelled {
+                counters["trajectory-fallback", default: 0] += 1
+                await serve(words, gate: Gate(open: true))
+            }
+            if !Task.isCancelled { workedAt = now; work = nil }
+        }
+        return true
+    }
 
     // MARK: Working
 
@@ -297,12 +362,16 @@ import Foundation
         func keep() { if !kept { kept = true; history.append(request) } }
         var talked = false
         var actedAt: Double?, restarts = 0
+        var lastDelta: DeltaResult?
         for turn in 0..<50 {
             guard active, !Task.isCancelled else { return }
             // After one start-over the screen has to rest, or a long animation
             // would cost a request for every frame.
             if turn > 0 || now - changedAt < 0.13 { await settle(since: changedAt - 0.001, least: 0, most: restarts > 0 ? 1.5 : 0.5, rest: restarts > 0 ? 0.22 : 0.12) }
-            guard let picture = await picture(after: actedAt) else { try? await Task.sleep(for: .milliseconds(100)); continue }
+            guard let captured = await picture(after: actedAt, delta: lastDelta) else { try? await Task.sleep(for: .milliseconds(100)); continue }
+            let picture = captured.message
+            let beforeFP = captured.fingerprint
+            lastDelta = nil
             let asked = now
             var steps = [Step](), outcomes = [Outcome](), text = "", first = 0.0
             var moved = 0.0, jumped = false, patience = 0.0, over = false
@@ -390,6 +459,35 @@ import Foundation
                 // The model needs about a second, and a screen that is still moving
                 // starts it over. So ask early rather than wait for certainty.
                 await settle(since: moved, least: jumped ? 0.3 : 0.12, most: jumped ? 2.2 : 1.2)
+                if let afterImage = capture?.latestFrame {
+                    let afterFP = await Task.detached(priority: .userInitiated) { FrameDelta.fingerprint(afterImage) }.value
+                    let delta = FrameDelta.compare(beforeFP, afterFP)
+                    lastDelta = delta
+                    if !delta.changed { counters["delta-unchanged", default: 0] += 1 }
+                    if turn == 0,
+                       steps.count == 1,
+                       outcomes.first?.ok == true,
+                       let step = steps.first,
+                       TrajectoryAction.isReplayable(name: step.name) {
+                        let args = step.arguments.isEmpty ? "{}" : step.arguments
+                        let size = shown?.size ?? (1000, 1000)
+                        let action = TrajectoryAction(
+                            name: step.name,
+                            arguments: args,
+                            pixels: hands.pixels,
+                            width: size.0,
+                            height: size.1,
+                            screenIndependent: TrajectoryAction.isScreenIndependent(name: step.name, arguments: args)
+                        )
+                        TrajectoryStore.shared.record(
+                            utterance: words,
+                            language: VoiceLanguage.current.rawValue,
+                            screenHashBefore: beforeFP.hash,
+                            action: action,
+                            delta: delta
+                        )
+                    }
+                }
             }
             if patience > 0 { await change(within: patience) }
             actedAt = moved > 0 ? moved : nil
@@ -461,14 +559,23 @@ import Foundation
 
     private func deliver(_ gestures: [Gesture], each: (Double) -> Void = { _ in }) async -> Bool {
         for gesture in gestures {
+            let safeGesture = gesture.staying
             // Nothing was sent yet, so waiting for a repair is safe.
-            if !gesture.navigation {
+            if !safeGesture.navigation {
                 let limit = now + 6
                 while alive, clear?() == false, now < limit, !Task.isCancelled { try? await Task.sleep(for: .milliseconds(60)) }
             }
             each(now)
-            guard gesture.valid, alive, !Task.isCancelled, let perform else { return false }
-            guard (try? await perform(gesture)) == true else { counters["undelivered", default: 0] += 1; return false }
+            guard safeGesture.valid, alive, !Task.isCancelled, let perform else { return false }
+            let task = Task<Bool, Never> { (try? await perform(safeGesture)) == true }
+            gestureTask = task
+            let delivered = await withTaskCancellationHandler {
+                await task.value
+            } onCancel: {
+                task.cancel()
+            }
+            if gestureTask == task { gestureTask = nil }
+            guard delivered, !Task.isCancelled else { counters["undelivered", default: 0] += 1; return false }
         }
         return true
     }
@@ -529,17 +636,25 @@ import Foundation
         }
     }
     /// `step` is when the last step was sent, if the picture is to show its result.
-    private func picture(after step: Double? = nil) async -> [String: Any]? {
+    private func picture(after step: Double? = nil, delta: DeltaResult? = nil) async -> (message: [String: Any], fingerprint: FrameFingerprint)? {
         guard let capture, let image = capture.latestFrame, ScreenFrame.hasContrast(image) else { return nil }
         let view = view, side = setup.tuning.side ?? 1024
-        guard let photo = await Task.detached(priority: .userInitiated, operation: { ScreenPatch.photo(image, tall: side) }).value else { return nil }
+        let rendered = await Task.detached(priority: .userInitiated) {
+            (ScreenPatch.photo(image, tall: side), FrameDelta.fingerprint(image))
+        }.value
+        guard let photo = rendered.0 else { return nil }
         shown = (image, view, (Double(photo.width), Double(photo.height)))
         counters["pictures", default: 0] += 1
-        return ["role": "user", "content": [
-            ["type": "text", "text": (hands.pixels ? "The screen now, \(photo.width) by \(photo.height) pixels" : "The screen now")
-                + (step.map { changedAt < $0 } == true ? ". Nothing on it changed since your last step, so it may still be loading:" : ":")],
+        var label = (hands.pixels ? "The screen now, \(photo.width) by \(photo.height) pixels" : "The screen now")
+            + (step.map { changedAt < $0 } == true ? ". Nothing on it changed since your last step, so it may still be loading:" : ":")
+        if let hint = delta?.modelHint {
+            label += "\n" + hint
+        }
+        let message: [String: Any] = ["role": "user", "content": [
+            ["type": "text", "text": label],
             ["type": "image_url", "image_url": ["url": "data:image/jpeg;base64," + photo.data.base64EncodedString()]],
         ] as [[String: Any]]]
+        return (message, rendered.1)
     }
 
     // MARK: Model
