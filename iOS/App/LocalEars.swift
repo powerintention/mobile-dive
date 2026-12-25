@@ -238,6 +238,13 @@ final class LocalEars: Ears, @unchecked Sendable {
         asked = false
         dropping = true
         guard text.contains(where: { $0.isLetter || $0.isNumber }) else { return nil }
+        // M5.1 voice-origin check, upstream of any execution. The transcript is kept intact:
+        // RouterCall.listen / say and MasterMissionRunner refuse to auto-execute a blocked
+        // utterance (reported speech, quoted order, narration, example, playback) with its reason.
+        let origin = ReportedSpeechGuard.assess(text)
+        if origin.blocksAutoExecution {
+            EarsState.set("Origine de la voix : " + (origin.reason ?? "reported-speech") + " · pas d’exécution automatique")
+        }
         return Words(text: text, final: true, finished: 1)
     }
 

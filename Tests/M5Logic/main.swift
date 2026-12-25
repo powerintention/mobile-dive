@@ -943,5 +943,206 @@ let otherLaunch = fixRunner.run(importOK(otherMission)[0].payload) { _, _ in
 }
 check(otherLaunch.status == .dispatched && otherLaunch.attemptId == trialAttemptId, "Same attemptId on another missionId is not a duplicate")
 
+
+// MARK: M5.1 — reported-speech guard, post-action verification, PILOES-Missions-37 exports
+
+let reportedBlocked: [(String, ReportedSpeechKind)] = [
+    ("il m'a dit d'ouvrir les réglages", .reportedSpeech),
+    ("Il m’a dit d’ouvrir les réglages", .reportedSpeech),
+    ("elle dit ouvre Safari", .reportedSpeech),
+    ("dans la vidéo ils disent fais défiler", .playback),
+    ("par exemple ouvre les notes", .metaExample),
+    ("je raconte : ouvre le budget", .narration),
+    ("\"ouvre les réglages\"", .quotedOrder),
+    ("« ouvre les réglages »", .quotedOrder),
+    ("he told me to open settings", .reportedSpeech),
+    ("she said to scroll down", .reportedSpeech),
+    ("for example open the budget", .metaExample),
+    ("in the video they say open Safari", .playback),
+]
+for (phrase, kind) in reportedBlocked {
+    let verdict = ReportedSpeechGuard.assess(phrase)
+    check(verdict.blocksAutoExecution && verdict.kind == kind, "Reported speech blocked (\(kind.rawValue)): \(phrase)")
+    check(verdict.reason?.hasPrefix(kind.rawValue) == true, "Blocked utterance carries an explicit reason: \(phrase)")
+}
+
+let directCommands = [
+    "ouvre les réglages",
+    "open settings",
+    "fais défiler vers le bas",
+    "tape budget",
+    "dis bonjour",
+    "Trouver budget",
+    "lance le raccourci PILOES",
+    "scroll down",
+    "montre les numéros",
+]
+for phrase in directCommands {
+    let verdict = ReportedSpeechGuard.assess(phrase)
+    check(!verdict.blocksAutoExecution && verdict.reason == nil, "Direct command still passes: \(phrase)")
+}
+
+func m51Trial(mission: String, attempt: String, intention: String) -> String {
+    """
+    {"missionId":"\(mission)","attemptId":"\(attempt)","piloesPath":["PILOES","SEMES FAMILY HOME","Budget","Sorties"],"intention":"\(intention)","allowedCapabilities":["readScreen","scroll"],"masterIntentionScore":0.8,"gestureConfidence":0.8}
+    """
+}
+
+func m51Write(_ name: String, export: String, trial: String) {
+    let dir = "/workspace/m51/reconcile"
+    try? FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true)
+    try? export.write(toFile: dir + "/" + name + ".jsonl", atomically: true, encoding: .utf8)
+    try? trial.write(toFile: dir + "/" + name + "-trial.json", atomically: true, encoding: .utf8)
+}
+
+// Queued, unverified, imported attemptId preserved, then Oui.
+let qMission = "a1000000-0000-4000-8000-000000000001"
+let qAttempt = "b1000000-0000-4000-8000-000000000001"
+let qTrial = m51Trial(mission: qMission, attempt: qAttempt, intention: "Trouver budget")
+let qStore = MasterFeedbackStore(fileURL: isolatedDir("m51-queued").appendingPathComponent("master_feedback.jsonl"))
+let qLaunch = MasterMissionRunner(store: qStore).run(importOK(qTrial)[0].payload, queuedWhenNotDispatched: true, sourceSchema: importOK(qTrial)[0].sourceSchema) { _, _ in
+    MasterMissionExecution(dispatched: false, executionSucceeded: false, engine: "none", outcome: "not-dispatched")
+}
+check(qLaunch.status == .queued && qLaunch.attemptId == qAttempt, "M5.1 queued launch preserves imported attemptId")
+check(qLaunch.launchState == "queued" && qLaunch.executionSucceeded == nil, "Queued launchState stays queued and executionSucceeded stays nil")
+if case .recorded = qStore.recordHumanVoteForLatestAttempt(confirmed: true) {
+    check(true, "Oui vote recorded on queued M5.1 attempt")
+} else {
+    check(false, "Oui vote must be recorded on queued M5.1 attempt")
+}
+let qExport = qStore.exportReportJSONL()
+check(!qExport.contains("\"executionSucceeded\""), "Queued export does not claim executionSucceeded")
+m51Write("queued", export: qExport, trial: qTrial)
+
+// Dispatched, unverified.
+let dMission = "a1000000-0000-4000-8000-000000000002"
+let dAttempt = "b1000000-0000-4000-8000-000000000002"
+let dTrial = m51Trial(mission: dMission, attempt: dAttempt, intention: "Trouver budget")
+let dStore = MasterFeedbackStore(fileURL: isolatedDir("m51-dispatched").appendingPathComponent("master_feedback.jsonl"))
+let dLaunch = MasterMissionRunner(store: dStore).run(importOK(dTrial)[0].payload, sourceSchema: importOK(dTrial)[0].sourceSchema) { _, _ in
+    MasterMissionExecution(dispatched: true, executionSucceeded: false, engine: "router-pipeline", outcome: "dispatched")
+}
+check(dLaunch.status == .dispatched && dLaunch.attemptId == dAttempt, "M5.1 dispatched launch preserves imported attemptId")
+check(dLaunch.executionSucceeded == nil, "Dispatched without verification keeps executionSucceeded nil")
+check(dLaunch.reportJSONL.contains("\"launchState\":\"dispatched\""), "Dispatched report keeps launchState dispatched")
+let dExport = dStore.exportReportJSONL()
+check(!dExport.contains("\"executionSucceeded\""), "Dispatched unverified export omits executionSucceeded")
+m51Write("dispatched", export: dExport, trial: dTrial)
+
+// Real delta verification: changed screen => success, with audit detail, same attemptId.
+let sMission = "a1000000-0000-4000-8000-000000000003"
+let sAttempt = "b1000000-0000-4000-8000-000000000003"
+let sTrial = m51Trial(mission: sMission, attempt: sAttempt, intention: "Trouver budget")
+let sStore = MasterFeedbackStore(fileURL: isolatedDir("m51-success").appendingPathComponent("master_feedback.jsonl"))
+let sLaunch = MasterMissionRunner(store: sStore).run(importOK(sTrial)[0].payload, sourceSchema: importOK(sTrial)[0].sourceSchema) { _, _ in
+    MasterMissionExecution(dispatched: true, executionSucceeded: false, engine: "router-pipeline", outcome: "dispatched")
+}
+check(sLaunch.executionSucceeded == nil, "Before verification, dispatched success candidate is unverified")
+let beforeOutline = [UInt8](repeating: 20, count: 48 * 96)
+var afterOutline = beforeOutline
+for i in 0..<80 { afterOutline[i] = 220 }
+let changedBefore = FrameDelta.fingerprint(outline: beforeOutline)
+let changedAfter = FrameDelta.fingerprint(outline: afterOutline)
+let successCheck = PostActionVerifier.fromDelta(before: changedBefore, after: changedAfter, delivered: true)
+check(successCheck?.succeeded == true, "Changed screen delta is a verified success")
+check(successCheck?.detail.contains("frame-delta changed=true") == true, "Verified success detail names the frame delta")
+let ledger = MasterVerificationLedger()
+ledger.arm(MasterVerificationLedger.Target(
+    missionId: sMission, attemptId: sAttempt, piloesPath: ["PILOES", "SEMES FAMILY HOME", "Budget", "Sorties"],
+    intention: "Trouver budget", masterIntentionScore: 0.8, gestureConfidence: 0.8
+))
+let recordedSuccess = ledger.record(successCheck, words: "Trouver budget", store: sStore)
+check(recordedSuccess == true, "Ledger records verified success for the matching dispatched mission")
+check(ledger.record(successCheck, words: "Trouver budget", store: sStore) == nil, "A verification is consumed once")
+if case .recorded = sStore.recordHumanVoteForLatestAttempt(confirmed: false) {
+    check(true, "Non vote recorded separately after verified success")
+} else {
+    check(false, "Non vote must still be attributable after verification")
+}
+let sExport = sStore.exportReportJSONL()
+check(sExport.contains("\"executionSucceeded\":true"), "Verified success exported as executionSucceeded true")
+check(sExport.contains("\"verificationDetail\""), "Verified success exports the auditable verification detail")
+check(sExport.contains("\"launchState\":\"dispatched\""), "Verified success keeps launchState dispatched")
+check(sExport.contains(sAttempt), "Verified success keeps the imported attemptId")
+m51Write("verified-success", export: sExport, trial: sTrial)
+
+// Real delta verification: unchanged screen => failure.
+let fMission = "a1000000-0000-4000-8000-000000000004"
+let fAttempt = "b1000000-0000-4000-8000-000000000004"
+let fTrial = m51Trial(mission: fMission, attempt: fAttempt, intention: "Trouver budget")
+let fStore = MasterFeedbackStore(fileURL: isolatedDir("m51-failure").appendingPathComponent("master_feedback.jsonl"))
+_ = MasterMissionRunner(store: fStore).run(importOK(fTrial)[0].payload, sourceSchema: importOK(fTrial)[0].sourceSchema) { _, _ in
+    MasterMissionExecution(dispatched: true, executionSucceeded: false, engine: "router-pipeline", outcome: "dispatched")
+}
+let sameAfter = FrameDelta.fingerprint(outline: beforeOutline)
+let failureCheck = PostActionVerifier.fromDelta(before: changedBefore, after: sameAfter, delivered: true)
+check(failureCheck?.succeeded == false, "Unchanged screen delta is a verified failure")
+check(PostActionVerifier.fromDelta(before: changedBefore, after: nil, delivered: true) == nil, "Missing after frame is not a verification")
+check(PostActionVerifier.fromDelta(before: nil, after: changedAfter, delivered: true) == nil, "Missing before frame is not a verification")
+let failLedger = MasterVerificationLedger()
+failLedger.arm(MasterVerificationLedger.Target(
+    missionId: fMission, attemptId: fAttempt, piloesPath: ["PILOES", "SEMES FAMILY HOME", "Budget", "Sorties"],
+    intention: "Trouver budget", masterIntentionScore: 0.8, gestureConfidence: 0.8
+))
+check(failLedger.record(nil, words: "Trouver budget", store: fStore) == nil, "No verification leaves executionSucceeded unset")
+check(!fStore.exportReportJSONL().contains("\"executionSucceeded\""), "Without a real check the export still omits executionSucceeded")
+check(failLedger.record(failureCheck, words: "Trouver budget", store: fStore) == false, "Ledger records verified failure")
+let callbackFail = PostActionVerifier.fromDelta(before: changedBefore, after: changedAfter, delivered: false)
+check(callbackFail?.succeeded == false && callbackFail?.source == PostActionVerifier.callbackSource, "Undelivered action is a verified callback failure")
+let fExport = fStore.exportReportJSONL()
+check(fExport.contains("\"executionSucceeded\":false"), "Verified failure exported as executionSucceeded false")
+check(fExport.contains("frame-delta changed=false"), "Verified failure exports its frame-delta detail")
+m51Write("verified-failure", export: fExport, trial: fTrial)
+
+// Reported speech intention is downgraded and never executed; attemptId preserved.
+let rMission = "a1000000-0000-4000-8000-000000000005"
+let rAttempt = "b1000000-0000-4000-8000-000000000005"
+let rIntention = "il m'a dit d'ouvrir les réglages"
+let rTrial = m51Trial(mission: rMission, attempt: rAttempt, intention: rIntention)
+let rImported = importOK(rTrial)
+check(rImported.first?.payload.attemptId == rAttempt, "Reported-speech trial keeps imported attemptId at import")
+let rStore = MasterFeedbackStore(fileURL: isolatedDir("m51-reported").appendingPathComponent("master_feedback.jsonl"))
+nonisolated(unsafe) var reportedExecuted = false
+let rLaunch = MasterMissionRunner(store: rStore).run(rImported[0].payload, queuedWhenNotDispatched: true, sourceSchema: rImported[0].sourceSchema) { _, _ in
+    reportedExecuted = true
+    return MasterMissionExecution(dispatched: true, executionSucceeded: true, engine: "mock", outcome: "success")
+}
+check(!reportedExecuted, "Reported-speech intention is not executed")
+check(rLaunch.status == .awaitingHuman, "Reported-speech intention is downgraded to awaiting human")
+check(rLaunch.attemptId == rAttempt, "Reported-speech downgrade preserves imported attemptId")
+check(rLaunch.executionSucceeded == nil, "Reported-speech block has no verified executionSucceeded")
+if case .askHuman(let reason) = rLaunch.decision {
+    check(reason.contains("reported-speech"), "Reported-speech downgrade stores an explicit reason")
+} else {
+    check(false, "Reported-speech decision must be askHuman")
+}
+check(rLaunch.report?.outcome.contains("reported-speech") == true, "Reported-speech outcome records the reason")
+let rDup = MasterMissionRunner(store: rStore).run(rImported[0].payload, queuedWhenNotDispatched: true) { _, _ in
+    reportedExecuted = true
+    return MasterMissionExecution(dispatched: true, executionSucceeded: true, engine: "mock", outcome: "success")
+}
+check(rDup.status == .duplicateAttemptId && rDup.attemptId == rAttempt && !reportedExecuted, "Reported-speech attemptId reuse is still refused")
+if case .recorded = rStore.recordHumanVoteForLatestAttempt(confirmed: true) {
+    check(true, "Oui vote can still be attributed to a reported-speech attempt awaiting human")
+} else {
+    check(false, "Reported-speech attempt should remain votable")
+}
+let rExport = rStore.exportReportJSONL()
+check(!rExport.contains("\"executionSucceeded\":true"), "Reported-speech export never claims success")
+m51Write("reported", export: rExport, trial: rTrial)
+
+// Direct command mission still auto-executes.
+let cMission = "a1000000-0000-4000-8000-000000000006"
+let cAttempt = "b1000000-0000-4000-8000-000000000006"
+let cTrial = m51Trial(mission: cMission, attempt: cAttempt, intention: "ouvre les réglages")
+nonisolated(unsafe) var directExecuted = false
+let cLaunch = MasterMissionRunner(store: MasterFeedbackStore(fileURL: isolatedDir("m51-direct").appendingPathComponent("master_feedback.jsonl"))).run(importOK(cTrial)[0].payload) { _, _ in
+    directExecuted = true
+    return MasterMissionExecution(dispatched: true, executionSucceeded: false, engine: "router-pipeline", outcome: "dispatched")
+}
+check(directExecuted && cLaunch.status == .dispatched && cLaunch.attemptId == cAttempt, "Direct French command still auto-executes with its imported attemptId")
+check(cLaunch.executionSucceeded == nil, "Direct dispatched command stays unverified until a real check")
+
 print("M5 logic tests: \(passed) passed, \(failed) failed")
+
 if failed > 0 { exit(1) }

@@ -178,6 +178,7 @@ import Foundation
         let words = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard active, !words.isEmpty, words.utf8.count <= 4000 else { return false }
         quietAt = now
+        if refuseReportedSpeech(words) { return true }
         if !handleMacroCommand(words), !replayMacro(words), !instantly(words), !replayLearned(words) {
             begin(words, gate: Gate(open: true))
         }
@@ -215,6 +216,8 @@ import Foundation
     private func dispatchMasterIntention(_ intention: String) -> Bool {
         let words = intention.trimmingCharacters(in: .whitespacesAndNewlines)
         guard active, !words.isEmpty, words.utf8.count <= 4000 else { return false }
+        // M5.1: a reported / quoted / narrated intention is never handed to the pipeline.
+        guard !ReportedSpeechGuard.assess(words).blocksAutoExecution else { return false }
         quietAt = now
         counters["master-mission", default: 0] += 1
         if !handleSetOfMark(words), !handleShortcutsBridge(words), !instantly(words), !handleMacroCommand(words), !replayMacro(words), !replayLearned(words) {
@@ -229,6 +232,16 @@ import Foundation
         guard active else { return }
         for queued in MasterMissionSession.shared.takeQueued() {
             let ok = dispatchMasterIntention(queued.intention)
+            if ok {
+                MasterVerificationLedger.shared.arm(MasterVerificationLedger.Target(
+                    missionId: queued.missionId,
+                    attemptId: queued.attemptId,
+                    piloesPath: queued.piloesPath,
+                    intention: queued.intention,
+                    masterIntentionScore: queued.masterIntentionScore,
+                    gestureConfidence: queued.gestureConfidence
+                ))
+            }
             MasterFeedbackStore.shared.recordAutomaticOutcome(
                 missionId: queued.missionId,
                 attemptId: queued.attemptId,
@@ -244,6 +257,31 @@ import Foundation
         }
     }
 
+    /// M5.1: true when the utterance is reported speech, a quoted order, narration, an example or playback.
+    /// Nothing is executed; the owner is told why.
+    private func refuseReportedSpeech(_ words: String) -> Bool {
+        let origin = ReportedSpeechGuard.assess(words)
+        guard origin.blocksAutoExecution, let reason = origin.reason else { return false }
+        counters["reported-speech-blocked", default: 0] += 1
+        timings.append("reported speech blocked: " + reason)
+        tell(languageCode == "fr"
+             ? "Je n’exécute pas : discours rapporté ou citation (" + reason + "). Redis la demande directement si tu veux que je la fasse."
+             : "I won't execute that: reported speech or quotation (" + reason + "). Say the request directly if you want me to do it.")
+        return true
+    }
+
+    /// M5.1: hands a real post-action observation to the mission that is waiting for it.
+    private func noteMasterVerification(_ verification: PostActionVerification?, words: String) {
+        guard let verification else { return }
+        if let verified = MasterVerificationLedger.shared.record(verification, words: words) {
+            timings.append("master verification " + (verified ? "succeeded" : "failed") + ": " + verification.detail)
+        }
+    }
+
+    private func currentFingerprint() -> FrameFingerprint? {
+        capture?.latestFrame.map { FrameDelta.fingerprint($0) }
+    }
+
     // MARK: Listening
 
     private func listen(_ heard: RouterEars.Words) {
@@ -251,6 +289,16 @@ import Foundation
         guard words.contains(where: { $0.isLetter || $0.isNumber }) else { return }
         if echoes(words) {
             if heard.final { counters["echo", default: 0] += 1; early?.gate.shut(); early = nil }
+            return
+        }
+        // M5.1: reported speech never auto-executes, including a sentence started early.
+        if ReportedSpeechGuard.assess(words).blocksAutoExecution {
+            if heard.final {
+                early?.gate.shut(); early = nil
+                _ = refuseReportedSpeech(words)
+            } else if let early {
+                early.gate.shut(); self.early = nil; work?.cancel(); work = nil
+            }
             return
         }
         if heard.final {
@@ -333,6 +381,7 @@ import Foundation
         cancelActiveGesture()
         work?.cancel()
         let before = work
+        let beforeFP = currentFingerprint()
         work = Task { [weak self] in
             await before?.value
             guard let self, !Task.isCancelled else { return }
@@ -340,7 +389,13 @@ import Foundation
                 if !Task.isCancelled { workedAt = now; work = nil }
                 return
             }
+            let movedAt = now
             let ok = await deliver([gesture])
+            if ok { await settle(since: movedAt, least: 0.15, most: 0.85, rest: 0.12) }
+            noteMasterVerification(
+                PostActionVerifier.fromDelta(before: beforeFP, after: currentFingerprint(), delivered: ok),
+                words: words
+            )
             timings.append(String(format: "instant %@ %.2fs after the voice, took %.2fs", ok ? "done" : "failed", started - quietAt, now - started))
             if ok {
                 history.append(["role": "user", "content": "The owner says: " + words + "\n(Mobile Dive already did that by itself.)"])
@@ -400,6 +455,14 @@ import Foundation
                 delta = DeltaResult(changed: false, score: 0, beforeHash: beforeFP?.hash ?? "", afterHash: "")
             }
             TrajectoryStore.shared.recordReplayOutcome(id: entry.id, delta: delta)
+            if ok {
+                noteMasterVerification(
+                    PostActionVerifier.fromDelta(before: beforeFP, after: currentFingerprint(), delivered: true),
+                    words: words
+                )
+            } else {
+                noteMasterVerification(PostActionVerifier.callback(succeeded: false, detail: "trajectory replay not delivered"), words: words)
+            }
             timings.append(String(format: "trajectory %@ %.2fs after voice (delta=%.3f)",
                                   ok && delta.changed ? "replayed" : "fallback", now - started, delta.score))
             if ok && delta.changed {
@@ -493,7 +556,14 @@ import Foundation
                             return
                         }
                     }
+                    let beforeFP = self.currentFingerprint()
+                    let movedAt = self.now
                     let ok = await self.deliver([.tap(tapX, tapY)])
+                    if ok { await self.settle(since: movedAt, least: 0.15, most: 0.85, rest: 0.12) }
+                    self.noteMasterVerification(
+                        PostActionVerifier.fromDelta(before: beforeFP, after: self.currentFingerprint(), delivered: ok),
+                        words: words
+                    )
                     self.history.append(["role": "user", "content": "The owner says: " + words + "\n(Mobile Dive tapped Set-of-Mark #\(index) in 0 tokens.)"])
                     self.history.append(["role": "assistant", "content": ok ? "OK." : "Tap failed."])
                     self.onStep?(ok ? .success : .failed)
@@ -556,6 +626,13 @@ import Foundation
                 }
             }
             let opened = await ShortcutsBridge.open(url)
+            // Opening a shortcut is not proof it finished: only a failed open is a verified failure.
+            if !opened {
+                self.noteMasterVerification(
+                    PostActionVerifier.callback(succeeded: false, detail: "Shortcuts / a-Shell bridge did not open"),
+                    words: words
+                )
+            }
             self.history.append(["role": "user", "content": "The owner says: " + words + "\n(Mobile Dive launched zero-vision bridge in 0 tokens.)"])
             self.history.append(["role": "assistant", "content": opened ? "OK." : "Bridge unavailable."])
             self.onStep?(opened ? .success : .failed)
@@ -690,6 +767,10 @@ import Foundation
             }
             guard !Task.isCancelled else { return }
             if chain.completed {
+                noteMasterVerification(
+                    PostActionVerifier.callback(succeeded: true, detail: "macro replay completed with a visual delta after every step"),
+                    words: words
+                )
                 store.recordMacroOutcome(id: macro.id, success: true)
                 counters["macro-replay", default: 0] += 1
                 timings.append(String(format: "macro %@ replayed %d steps in 0 tokens, %.2fs", macro.displayName, chain.finishedSteps, now - started))
@@ -703,6 +784,10 @@ import Foundation
                 if chain.finishedSteps == 0, why != .interrupted {
                     await serve(words, gate: Gate(open: true))
                 } else {
+                    noteMasterVerification(
+                        PostActionVerifier.callback(succeeded: false, detail: "macro replay aborted: " + why.rawValue),
+                        words: words
+                    )
                     store.recordMacroOutcome(id: macro.id, success: false)
                     onStep?(.failed)
                 }
@@ -733,10 +818,22 @@ import Foundation
         var talked = false
         var actedAt: Double?, restarts = 0
         var lastDelta: DeltaResult?
+        var missionBeforeFP: FrameFingerprint?
+        var missionCompared = false
+        var missionMoved = false
         var demoSteps = [ChainGesture]()
         var demoHash = ""
         var demoBroken = false
         defer { finishDemonstration(demoSteps, hash: demoHash, broken: demoBroken) }
+        defer {
+            // M5.1: only a real comparison of captured frames before and after the gestures counts.
+            if missionMoved, missionCompared {
+                noteMasterVerification(
+                    PostActionVerifier.fromDelta(before: missionBeforeFP, after: currentFingerprint(), delivered: true),
+                    words: words
+                )
+            }
+        }
         for turn in 0..<50 {
             guard active, !Task.isCancelled else { return }
             // After one start-over the screen has to rest, or a long animation
@@ -745,6 +842,7 @@ import Foundation
             guard let captured = await picture(after: actedAt, delta: lastDelta) else { try? await Task.sleep(for: .milliseconds(100)); continue }
             let picture = captured.message
             let beforeFP = captured.fingerprint
+            if missionBeforeFP == nil { missionBeforeFP = beforeFP }
             lastDelta = nil
             let asked = now
             var steps = [Step](), outcomes = [Outcome](), text = "", first = 0.0
@@ -829,6 +927,7 @@ import Foundation
             // An answer ends the request. A word on the way, sent with other steps, doesn't.
             if over, moved == 0 { finished = true; return }
             if moved > 0 {
+                missionMoved = true
                 onStep?(outcomes.allSatisfy(\.ok) ? .success : .failed)
                 // The model needs about a second, and a screen that is still moving
                 // starts it over. So ask early rather than wait for certainty.
@@ -839,6 +938,7 @@ import Foundation
                     let afterFP = await Task.detached(priority: .userInitiated) { FrameDelta.fingerprint(afterImage) }.value
                     delta = FrameDelta.compare(beforeFP, afterFP)
                     lastDelta = delta
+                    missionCompared = true
                     if !delta.changed { counters["delta-unchanged", default: 0] += 1 }
                     if turn == 0,
                        steps.count == 1,

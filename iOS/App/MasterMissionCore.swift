@@ -193,6 +193,9 @@ struct MasterFeedbackEvent: Codable, Sendable, Equatable, Identifiable {
     let userConfirmedIntention: Bool?
     let masterIntentionScore: Double
     let gestureConfidence: Double
+    /// M5.1: auditable detail of the real post-action check that set executionSucceeded.
+    /// Absent when no verification happened.
+    var verificationDetail: String? = nil
 }
 
 struct MasterMissionReport: Codable, Sendable, Equatable {
@@ -270,7 +273,8 @@ final class MasterFeedbackStore: @unchecked Sendable {
         executionSucceeded: Bool?,
         masterIntentionScore: Double,
         gestureConfidence: Double,
-        now: Date = Date()
+        now: Date = Date(),
+        verificationDetail: String? = nil
     ) -> MasterFeedbackEvent {
         let event = MasterFeedbackEvent(
             id: UUID(),
@@ -283,7 +287,8 @@ final class MasterFeedbackStore: @unchecked Sendable {
             executionSucceeded: executionSucceeded,
             userConfirmedIntention: nil,
             masterIntentionScore: masterIntentionScore,
-            gestureConfidence: gestureConfidence
+            gestureConfidence: gestureConfidence,
+            verificationDetail: executionSucceeded == nil ? nil : verificationDetail
         )
         lock.lock()
         events.append(event)
@@ -1362,6 +1367,11 @@ struct MasterMissionRunner: Sendable {
         if MissionAttribution.isUnattributed(mission.missionId) {
             decision = .rejected(.emptyMissionId)
         }
+        // M5.1: reported speech, quoted orders, narration, examples and playback never auto-execute.
+        let origin = ReportedSpeechGuard.assess(mission.intention)
+        if origin.blocksAutoExecution, case .autoExecute = decision {
+            decision = .askHuman(reason: origin.reason ?? "reported-speech")
+        }
         if case .rejected(let error) = decision {
             return MasterMissionLaunchResult(
                 status: .rejected,
@@ -1443,6 +1453,18 @@ struct MasterMissionRunner: Sendable {
             now: now
         )
 
+        // M5.1: a dispatched mission that was not verified yet waits for a real post-action check.
+        if status == .dispatched, verifiedResult == nil {
+            MasterVerificationLedger.shared.arm(MasterVerificationLedger.Target(
+                missionId: mission.missionId,
+                attemptId: attemptId,
+                piloesPath: mission.piloesPath,
+                intention: mission.intention,
+                masterIntentionScore: mission.masterIntentionScore,
+                gestureConfidence: mission.gestureConfidence
+            ))
+        }
+
         let decisionLabel: String
         switch decision {
         case .autoExecute: decisionLabel = "auto-execute"
@@ -1506,5 +1528,373 @@ struct MasterMissionRunner: Sendable {
         let prefix = "trouve "
         if intention.lowercased().hasPrefix(prefix) { return String(intention.dropFirst(prefix.count)) }
         return intention
+    }
+}
+
+// MARK: - M5.1 reported-speech / voice-origin guard (deterministic, French + English)
+
+/// Why an utterance is not a direct order from the owner.
+enum ReportedSpeechKind: String, Sendable, Equatable {
+    case reportedSpeech = "reported-speech"
+    case quotedOrder = "quoted-order"
+    case narration = "narration"
+    case metaExample = "meta-example"
+    case playback = "playback"
+}
+
+struct ReportedSpeechVerdict: Sendable, Equatable {
+    /// True when the utterance must not be auto-executed.
+    let blocksAutoExecution: Bool
+    let kind: ReportedSpeechKind?
+    /// The cue that triggered the block (normalized), for the audit trail.
+    let cue: String?
+
+    static let direct = ReportedSpeechVerdict(blocksAutoExecution: false, kind: nil, cue: nil)
+
+    /// Stable reason stored in decisions and outcomes, e.g. "reported-speech:il m'a dit".
+    var reason: String? {
+        guard blocksAutoExecution, let kind else { return nil }
+        return kind.rawValue + ":" + (cue ?? "")
+    }
+}
+
+/// Detects reported speech, quoted orders, narration, meta-examples and third-party / playback
+/// cues before anything is executed. Pure string rules: same input, same verdict.
+/// Direct commands ("ouvre les réglages", "dis bonjour", "open settings") pass unchanged.
+enum ReportedSpeechGuard {
+    private struct Rule: Sendable {
+        let cue: String
+        let kind: ReportedSpeechKind
+    }
+
+    /// Cues are written already normalized (lowercase, no accents, straight apostrophes).
+    private static let rules: [Rule] = [
+        // French reported speech
+        Rule(cue: "il m'a dit", kind: .reportedSpeech),
+        Rule(cue: "elle m'a dit", kind: .reportedSpeech),
+        Rule(cue: "on m'a dit", kind: .reportedSpeech),
+        Rule(cue: "ils m'ont dit", kind: .reportedSpeech),
+        Rule(cue: "elles m'ont dit", kind: .reportedSpeech),
+        Rule(cue: "il m'avait dit", kind: .reportedSpeech),
+        Rule(cue: "elle m'avait dit", kind: .reportedSpeech),
+        Rule(cue: "tu m'as dit", kind: .reportedSpeech),
+        Rule(cue: "vous m'avez dit", kind: .reportedSpeech),
+        Rule(cue: "il m'a demande de", kind: .reportedSpeech),
+        Rule(cue: "elle m'a demande de", kind: .reportedSpeech),
+        Rule(cue: "on m'a demande de", kind: .reportedSpeech),
+        Rule(cue: "ils m'ont demande de", kind: .reportedSpeech),
+        Rule(cue: "il dit", kind: .reportedSpeech),
+        Rule(cue: "elle dit", kind: .reportedSpeech),
+        Rule(cue: "ils disent", kind: .reportedSpeech),
+        Rule(cue: "elles disent", kind: .reportedSpeech),
+        Rule(cue: "il a dit", kind: .reportedSpeech),
+        Rule(cue: "elle a dit", kind: .reportedSpeech),
+        Rule(cue: "ils ont dit", kind: .reportedSpeech),
+        Rule(cue: "elles ont dit", kind: .reportedSpeech),
+        Rule(cue: "il disait", kind: .reportedSpeech),
+        Rule(cue: "elle disait", kind: .reportedSpeech),
+        Rule(cue: "quelqu'un a dit", kind: .reportedSpeech),
+        Rule(cue: "quelqu'un m'a dit", kind: .reportedSpeech),
+        Rule(cue: "quelqu'un dit", kind: .reportedSpeech),
+        Rule(cue: "selon lui", kind: .reportedSpeech),
+        Rule(cue: "selon elle", kind: .reportedSpeech),
+        Rule(cue: "selon eux", kind: .reportedSpeech),
+        Rule(cue: "d'apres lui", kind: .reportedSpeech),
+        Rule(cue: "d'apres elle", kind: .reportedSpeech),
+        Rule(cue: "il m'a ordonne", kind: .reportedSpeech),
+        Rule(cue: "elle m'a ordonne", kind: .reportedSpeech),
+        // French narration
+        Rule(cue: "je raconte", kind: .narration),
+        Rule(cue: "je racontais", kind: .narration),
+        Rule(cue: "je te raconte", kind: .narration),
+        Rule(cue: "je vous raconte", kind: .narration),
+        Rule(cue: "il raconte", kind: .narration),
+        Rule(cue: "elle raconte", kind: .narration),
+        Rule(cue: "je lis a voix haute", kind: .narration),
+        Rule(cue: "je cite", kind: .narration),
+        Rule(cue: "citation", kind: .narration),
+        // French meta-example
+        Rule(cue: "par exemple", kind: .metaExample),
+        Rule(cue: "exemple :", kind: .metaExample),
+        Rule(cue: "a titre d'exemple", kind: .metaExample),
+        Rule(cue: "imaginons que", kind: .metaExample),
+        Rule(cue: "supposons que", kind: .metaExample),
+        // French playback / third-party audio
+        Rule(cue: "dans la video", kind: .playback),
+        Rule(cue: "sur la video", kind: .playback),
+        Rule(cue: "la video dit", kind: .playback),
+        Rule(cue: "dans l'enregistrement", kind: .playback),
+        Rule(cue: "l'enregistrement dit", kind: .playback),
+        Rule(cue: "dans le message vocal", kind: .playback),
+        Rule(cue: "le haut-parleur", kind: .playback),
+        Rule(cue: "a la radio", kind: .playback),
+        Rule(cue: "a la tele", kind: .playback),
+        Rule(cue: "dans le podcast", kind: .playback),
+        Rule(cue: "la voix dit", kind: .playback),
+        Rule(cue: "entre guillemets", kind: .quotedOrder),
+        // English reported speech
+        Rule(cue: "he told me", kind: .reportedSpeech),
+        Rule(cue: "she told me", kind: .reportedSpeech),
+        Rule(cue: "they told me", kind: .reportedSpeech),
+        Rule(cue: "you told me", kind: .reportedSpeech),
+        Rule(cue: "someone told me", kind: .reportedSpeech),
+        Rule(cue: "he said", kind: .reportedSpeech),
+        Rule(cue: "she said", kind: .reportedSpeech),
+        Rule(cue: "they said", kind: .reportedSpeech),
+        Rule(cue: "someone said", kind: .reportedSpeech),
+        Rule(cue: "he says", kind: .reportedSpeech),
+        Rule(cue: "she says", kind: .reportedSpeech),
+        Rule(cue: "they say", kind: .reportedSpeech),
+        Rule(cue: "he asked me to", kind: .reportedSpeech),
+        Rule(cue: "she asked me to", kind: .reportedSpeech),
+        Rule(cue: "they asked me to", kind: .reportedSpeech),
+        Rule(cue: "according to him", kind: .reportedSpeech),
+        Rule(cue: "according to her", kind: .reportedSpeech),
+        Rule(cue: "according to them", kind: .reportedSpeech),
+        // English narration
+        Rule(cue: "i'm narrating", kind: .narration),
+        Rule(cue: "i am narrating", kind: .narration),
+        Rule(cue: "i recount", kind: .narration),
+        Rule(cue: "i'm recounting", kind: .narration),
+        Rule(cue: "i am recounting", kind: .narration),
+        Rule(cue: "i'm reading aloud", kind: .narration),
+        Rule(cue: "i am reading aloud", kind: .narration),
+        Rule(cue: "quote", kind: .narration),
+        // English meta-example
+        Rule(cue: "for example", kind: .metaExample),
+        Rule(cue: "for instance", kind: .metaExample),
+        Rule(cue: "as an example", kind: .metaExample),
+        Rule(cue: "example:", kind: .metaExample),
+        Rule(cue: "suppose that", kind: .metaExample),
+        Rule(cue: "imagine that", kind: .metaExample),
+        // English playback
+        Rule(cue: "in the video", kind: .playback),
+        Rule(cue: "on the video", kind: .playback),
+        Rule(cue: "the video says", kind: .playback),
+        Rule(cue: "in the recording", kind: .playback),
+        Rule(cue: "the recording says", kind: .playback),
+        Rule(cue: "on the radio", kind: .playback),
+        Rule(cue: "on tv", kind: .playback),
+        Rule(cue: "in the podcast", kind: .playback),
+        Rule(cue: "the voice says", kind: .playback),
+        Rule(cue: "playback", kind: .playback),
+        Rule(cue: "in quotes", kind: .quotedOrder),
+    ]
+
+    private static let quotePairs: [(Character, Character)] = [
+        ("\"", "\""), ("\u{201C}", "\u{201D}"), ("\u{00AB}", "\u{00BB}"), ("\u{201E}", "\u{201C}"),
+    ]
+
+    /// Lowercase, strip accents, unify apostrophes and dashes, collapse spaces.
+    static func normalize(_ text: String) -> String {
+        var out = ""
+        let folded = text.folding(options: [.diacriticInsensitive, .caseInsensitive], locale: Locale(identifier: "en_US_POSIX"))
+        for scalar in folded.unicodeScalars {
+            switch scalar {
+            case "\u{2019}", "\u{2018}", "\u{02BC}", "`", "\u{00B4}":
+                out.append("'")
+            case "\u{2010}", "\u{2011}", "\u{2013}", "\u{2014}":
+                out.append("-")
+            case "\u{00A0}", "\u{202F}", "\n", "\t", "\r":
+                out.append(" ")
+            default:
+                out.unicodeScalars.append(scalar)
+            }
+        }
+        return out.split(separator: " ", omittingEmptySubsequences: true).joined(separator: " ")
+    }
+
+    private static func isWordCharacter(_ c: Character) -> Bool {
+        c.isLetter || c.isNumber
+    }
+
+    /// Phrase match on word boundaries, so "il dit" does not match inside another word.
+    static func containsCue(_ haystack: String, _ cue: String) -> Bool {
+        guard !cue.isEmpty, let range = haystack.range(of: cue) else {
+            // search further occurrences below when the first one is not bounded
+            return false
+        }
+        var searchStart = haystack.startIndex
+        var found: Range<String.Index>? = range
+        while let current = found {
+            let beforeOK: Bool
+            if current.lowerBound == haystack.startIndex {
+                beforeOK = true
+            } else {
+                let before = haystack[haystack.index(before: current.lowerBound)]
+                beforeOK = !isWordCharacter(before) && before != "'"
+            }
+            let cueEndsWithWord = cue.last.map(isWordCharacter) ?? false
+            let afterOK: Bool
+            if !cueEndsWithWord || current.upperBound == haystack.endIndex {
+                afterOK = true
+            } else {
+                afterOK = !isWordCharacter(haystack[current.upperBound])
+            }
+            if beforeOK && afterOK { return true }
+            searchStart = haystack.index(after: current.lowerBound)
+            guard searchStart < haystack.endIndex else { return false }
+            found = haystack.range(of: cue, range: searchStart..<haystack.endIndex)
+        }
+        return false
+    }
+
+    /// The whole utterance is wrapped in quotation marks: a quoted order, not a spoken one.
+    static func isFullyQuoted(_ text: String) -> Bool {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let first = trimmed.first, let last = trimmed.last, trimmed.count >= 3 else { return false }
+        for (open, close) in quotePairs where first == open && last == close {
+            let inner = trimmed.dropFirst().dropLast()
+            if open == close {
+                return inner.contains(where: { $0.isLetter })
+            }
+            return inner.contains(where: { $0.isLetter }) && !inner.contains(close)
+        }
+        return false
+    }
+
+    static func containsQuotedSpan(_ text: String) -> Bool {
+        for (open, close) in quotePairs {
+            if open == close {
+                if text.filter({ $0 == open }).count >= 2 { return true }
+            } else if let start = text.firstIndex(of: open), text[text.index(after: start)...].contains(close) {
+                return true
+            }
+        }
+        return false
+    }
+
+    static func assess(_ text: String) -> ReportedSpeechVerdict {
+        let normalized = normalize(text)
+        guard !normalized.isEmpty else { return .direct }
+        if isFullyQuoted(text) {
+            return ReportedSpeechVerdict(blocksAutoExecution: true, kind: .quotedOrder, cue: "quoted-utterance")
+        }
+        // Playback, examples, narration and quotes are more specific than a bare reporting verb.
+        let priority: [ReportedSpeechKind] = [.playback, .metaExample, .narration, .quotedOrder, .reportedSpeech]
+        for kind in priority {
+            for rule in rules where rule.kind == kind && containsCue(normalized, rule.cue) {
+                return ReportedSpeechVerdict(blocksAutoExecution: true, kind: rule.kind, cue: rule.cue)
+            }
+        }
+        // A quotation introduced by a speech verb ("dit : « … »", "says: \"...\"").
+        if containsQuotedSpan(text) {
+            for verb in ["dit", "dit :", "disent", "said", "says", "told", "cite"] where containsCue(normalized, verb) {
+                return ReportedSpeechVerdict(blocksAutoExecution: true, kind: .quotedOrder, cue: verb)
+            }
+            if normalized.contains(": \"") || normalized.contains(":\u{00AB}") || normalized.contains(": \u{00AB}") {
+                return ReportedSpeechVerdict(blocksAutoExecution: true, kind: .quotedOrder, cue: "colon-quote")
+            }
+        }
+        return .direct
+    }
+}
+
+// MARK: - M5.1 real post-action verification (separate from launchState)
+
+/// Result of a real post-action check. Only created when something was actually observed:
+/// a screen comparison between two captured frames, or an explicit execution callback.
+struct PostActionVerification: Sendable, Equatable {
+    let succeeded: Bool
+    /// Auditable detail, e.g. "frame-delta changed=true score=0.120 before=… after=…".
+    let detail: String
+    let source: String
+}
+
+enum PostActionVerifier {
+    static let frameDeltaSource = "frame-delta"
+    static let callbackSource = "execution-callback"
+
+    /// Screen comparison after an action. Nil when either frame is missing: nothing was verified.
+    static func fromDelta(before: FrameFingerprint?, after: FrameFingerprint?, delivered: Bool) -> PostActionVerification? {
+        guard delivered else {
+            return callback(succeeded: false, detail: "action not delivered to the device")
+        }
+        guard let before, let after, !before.isEmpty, !after.isEmpty else { return nil }
+        let delta = FrameDelta.compare(before, after)
+        let detail = String(
+            format: "frame-delta changed=%@ score=%.3f before=%@ after=%@",
+            delta.changed ? "true" : "false", delta.score, delta.beforeHash, delta.afterHash
+        )
+        return PostActionVerification(succeeded: delta.changed, detail: detail, source: frameDeltaSource)
+    }
+
+    /// Explicit execution callback (the action pipeline reported completion or failure).
+    static func callback(succeeded: Bool, detail: String) -> PostActionVerification {
+        PostActionVerification(
+            succeeded: succeeded,
+            detail: "execution-callback " + (succeeded ? "ok" : "failed") + ": " + detail,
+            source: callbackSource
+        )
+    }
+}
+
+/// Missions that were dispatched and still wait for a real post-action verification.
+/// In memory only: after a relaunch an unverified mission simply stays executionSucceeded = nil.
+final class MasterVerificationLedger: @unchecked Sendable {
+    static let shared = MasterVerificationLedger()
+
+    struct Target: Sendable, Equatable {
+        let missionId: String
+        let attemptId: String
+        let piloesPath: [String]
+        let intention: String
+        let masterIntentionScore: Double
+        let gestureConfidence: Double
+    }
+
+    private let lock = NSLock()
+    private var waiting: [Target] = []
+
+    private static func key(_ text: String) -> String {
+        ReportedSpeechGuard.normalize(text).filter { $0.isLetter || $0.isNumber }
+    }
+
+    func arm(_ target: Target) {
+        lock.lock()
+        defer { lock.unlock() }
+        waiting.removeAll { $0.missionId == target.missionId && $0.attemptId == target.attemptId }
+        waiting.append(target)
+        if waiting.count > 10 { waiting.removeFirst(waiting.count - 10) }
+    }
+
+    var waitingCount: Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return waiting.count
+    }
+
+    /// Records a real verification for the dispatched mission whose intention matches `words`.
+    /// Returns the verified value, or nil when no mission was waiting or nothing was verified.
+    @discardableResult
+    func record(
+        _ verification: PostActionVerification?,
+        words: String,
+        store: MasterFeedbackStore = .shared,
+        now: Date = Date()
+    ) -> Bool? {
+        guard let verification else { return nil }
+        let wanted = Self.key(words)
+        guard !wanted.isEmpty else { return nil }
+        lock.lock()
+        guard let index = waiting.lastIndex(where: { Self.key($0.intention) == wanted }) else {
+            lock.unlock()
+            return nil
+        }
+        let target = waiting.remove(at: index)
+        lock.unlock()
+        store.recordAutomaticFeedback(
+            missionId: target.missionId,
+            attemptId: target.attemptId,
+            piloesPath: target.piloesPath,
+            intention: target.intention,
+            textDetected: false,
+            executionSucceeded: verification.succeeded,
+            masterIntentionScore: target.masterIntentionScore,
+            gestureConfidence: target.gestureConfidence,
+            now: now,
+            verificationDetail: verification.detail
+        )
+        return verification.succeeded
     }
 }

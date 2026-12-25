@@ -20,14 +20,14 @@ env:
 
 jobs:
   build-ipa:
-    runs-on: xcode-27
+    runs-on: macos-26
     timeout-minutes: 45
 
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Select Xcode 27
+      - name: Select Xcode (macos-26)
         run: |
           set -euo pipefail
           ls -d /Applications/Xcode*.app || true
