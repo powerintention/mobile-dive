@@ -64,6 +64,7 @@ struct SettingsPage: View {
             }
             SettingsVoice(changed: voiceChanged)
             TrajectorySettingsSection()
+            PiloesMvpSettingsSection()
             FlightSection {
                 KeyboardChoice()
                 DisclosureGroup { Text(ActionButton.steps) } label: {
@@ -329,6 +330,131 @@ struct TrajectorySettingsSection: View {
         }
         .onAppear {
             stats = TrajectoryStore.shared.stats()
+        }
+    }
+}
+
+/// M5 PILOES Master MVP controls: dual-score threshold (0.60 default), Shortcuts/a-Shell bridge,
+/// Set-of-Mark numbered overlay, and sovereign Oui/Non feedback counters.
+struct PiloesMvpSettingsSection: View {
+    @AppStorage(MasterChoice.thresholdKey) private var masterThreshold = MasterChoice.defaultThreshold
+    @AppStorage(ShortcutsChoice.enabledKey) private var shortcutsBridgeEnabled = true
+    @AppStorage(SetOfMarkChoice.enabledKey) private var setOfMarkEnabled = true
+    @State private var feedbackStats = MasterFeedbackStore.shared.stats()
+    @State private var confirmingClear = false
+    @State private var statusNote: String?
+
+    private var thresholdLabel: String {
+        let mode = masterThreshold >= MasterChoice.strictThreshold ? "Strict" : "MVP"
+        return String(format: "%.2f (%@)", masterThreshold, mode)
+    }
+
+    var body: some View {
+        FlightSection(
+            title: "PILOES · Master MVP (M5)",
+            footer: LocalizedStringKey(statusNote ?? "Seuil de confiance Master séparé du score de geste local (0,60 MVP par défaut, ajustable jusqu’à 0,95). Un vote Non rétrograde immédiatement la suggestion.")
+        ) {
+            FlightRow(
+                title: "Seuil d’Intention Master",
+                note: LocalizedStringKey("Actuel : \(thresholdLabel) · 0,60 MVP → 0,90+ strict"),
+                icon: "dial.high.fill",
+                hue: .lilac
+            ) {
+                Stepper(
+                    "",
+                    value: Binding(
+                        get: { MasterChoice.clamp(masterThreshold) },
+                        set: { masterThreshold = (MasterChoice.clamp($0) * 20).rounded() / 20 }
+                    ),
+                    in: MasterChoice.minThreshold...MasterChoice.maxThreshold,
+                    step: 0.05
+                )
+                .labelsHidden()
+            }
+            .accessibilityIdentifier("flight.masterThreshold")
+            Switch(
+                title: "Pont Raccourcis & a-Shell mini (0 vision)",
+                note: "Exécuter Raccourcis iOS et commandes a-Shell en 0 token avec garde-fou SafetyGate",
+                icon: "terminal.fill",
+                hue: .mint,
+                on: $shortcutsBridgeEnabled
+            )
+            .accessibilityIdentifier("flight.shortcutsBridge")
+            Switch(
+                title: "Surcouche numérotée Set-of-Mark",
+                note: "« Affiche les numéros », « Appuie sur 3 » en 0 token avec rejet si l’écran change",
+                icon: "number.circle.fill",
+                hue: .sky,
+                on: $setOfMarkEnabled
+            )
+            .accessibilityIdentifier("flight.setOfMark")
+            FlightRow(
+                title: "Feedback Master souverain",
+                note: LocalizedStringKey("Auto OK : \(feedbackStats.autoSuccessCount) · Oui : \(feedbackStats.humanYesCount) · Non : \(feedbackStats.humanNoCount) · Rétrogradées : \(feedbackStats.demotedMissionCount)"),
+                icon: "checkmark.seal.fill",
+                hue: .sky
+            ) {
+                HStack(spacing: 8) {
+                    Button("Oui") {
+                        let id = "quick-\(Int(Date().timeIntervalSince1970))"
+                        _ = MasterFeedbackStore.shared.recordHumanVote(
+                            missionId: id,
+                            attemptId: "settings-1",
+                            piloesPath: ["PILOES", "Settings"],
+                            intention: "Validation manuelle rapide",
+                            confirmed: true,
+                            masterIntentionScore: masterThreshold,
+                            gestureConfidence: 1.0
+                        )
+                        feedbackStats = MasterFeedbackStore.shared.stats()
+                        statusNote = "Vote Oui enregistré localement (master_feedback.jsonl)."
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .tint(FlightPalette.sea)
+                    .accessibilityIdentifier("flight.masterFeedbackYes")
+                    Button("Non") {
+                        let id = "quick-\(Int(Date().timeIntervalSince1970))"
+                        _ = MasterFeedbackStore.shared.recordHumanVote(
+                            missionId: id,
+                            attemptId: "settings-1",
+                            piloesPath: ["PILOES", "Settings"],
+                            intention: "Rejet manuel rapide",
+                            confirmed: false,
+                            masterIntentionScore: masterThreshold,
+                            gestureConfidence: 1.0
+                        )
+                        feedbackStats = MasterFeedbackStore.shared.stats()
+                        statusNote = "Vote Non enregistré — suggestion rétrogradée."
+                    }
+                    .buttonStyle(.bordered)
+                    .tint(.red)
+                    .accessibilityIdentifier("flight.masterFeedbackNo")
+                }
+            }
+            Button { confirmingClear = true } label: {
+                FlightRow(
+                    title: "Effacer le journal Master",
+                    note: feedbackStats.hasBackup ? "Sauvegarde existante : master_feedback.jsonl.bak" : "Sauvegarde réversible dans master_feedback.jsonl.bak",
+                    icon: "trash.fill",
+                    hue: .rose
+                )
+            }
+            .buttonStyle(RowButton())
+            .disabled(feedbackStats.totalEvents == 0)
+            .opacity(feedbackStats.totalEvents == 0 ? 0.5 : 1)
+            .accessibilityIdentifier("flight.masterFeedbackClear")
+            .confirmationDialog("Effacer le journal Master local ?", isPresented: $confirmingClear, titleVisibility: .visible) {
+                Button("Effacer (avec sauvegarde .bak)", role: .destructive) {
+                    let backedUp = MasterFeedbackStore.shared.clearWithBackup()
+                    feedbackStats = MasterFeedbackStore.shared.stats()
+                    statusNote = backedUp
+                        ? "Journal Master effacé (sauvegarde master_feedback.jsonl.bak)."
+                        : "Journal Master effacé."
+                }
+            }
+        }
+        .onAppear {
+            feedbackStats = MasterFeedbackStore.shared.stats()
         }
     }
 }

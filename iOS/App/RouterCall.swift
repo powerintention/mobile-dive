@@ -211,7 +211,7 @@ import Foundation
             } else {
                 quick = ""
                 early?.gate.shut(); early = nil
-                if !handleMacroCommand(words), !replayMacro(words), !instantly(words), !replayLearned(words) { line.moved(); begin(words, gate: Gate(open: true)) }
+                if !handleSetOfMark(words), !handleShortcutsBridge(words), !instantly(words), !handleMacroCommand(words), !replayMacro(words), !replayLearned(words) { line.moved(); begin(words, gate: Gate(open: true)) }
             }
         } else if work == nil || early != nil, Self.plain(early?.words ?? "") != Self.plain(words) {
             // Still talking: what was started for half a sentence is dropped.
@@ -382,6 +382,116 @@ import Foundation
     private func sensitiveRefusal(words: String, step: Step) async -> String? {
         guard SafetyGate.confirmationNeeded(enabled: SafetyChoice.enabled, utterance: words, actionName: step.name, arguments: step.arguments) != nil else { return nil }
         return await confirmIfSensitive(words, step: step) ? nil : "The owner did not confirm this sensitive action. Don't do it."
+    }
+
+
+    // MARK: M5 Set-of-Mark numbered overlay (0 tokens)
+
+    private func handleSetOfMark(_ words: String) -> Bool {
+        guard SetOfMarkChoice.enabled, !line.waiting, let command = SetOfMarkRegistry.parse(words) else { return false }
+        let registry = SetOfMarkRegistry.shared
+        switch command {
+        case .show:
+            registry.setVisible(true)
+            counters["som-show", default: 0] += 1
+            cancelActiveGesture()
+            work?.cancel()
+            tell(languageCode == "fr" ? "Numéros affichés." : languageCode == "es" ? "Números visibles." : "Numbers shown.")
+            return true
+        case .hide:
+            registry.setVisible(false)
+            counters["som-hide", default: 0] += 1
+            cancelActiveGesture()
+            work?.cancel()
+            tell(languageCode == "fr" ? "Numéros masqués." : languageCode == "es" ? "Números ocultos." : "Numbers hidden.")
+            return true
+        case .tap(let index):
+            let latest = capture?.latestFrame
+            let currentHash = latest.map { FrameDelta.fingerprint($0).hash } ?? ""
+            let currentSize = SurfaceSize(width: Double(latest?.width ?? 0), height: Double(latest?.height ?? 0))
+            let resolution = registry.resolve(
+                index: index,
+                currentFrameHash: currentHash,
+                currentSurface: currentSize,
+                safetyEnabled: SafetyChoice.enabled
+            )
+            switch resolution {
+            case .resolved(let target, let tapX, let tapY, let sensitive):
+                counters["som-tap", default: 0] += 1
+                cancelActiveGesture()
+                work?.cancel()
+                let before = work
+                work = Task { [weak self] in
+                    await before?.value
+                    guard !Task.isCancelled, let self else { return }
+                    if let sensitive {
+                        let promptText = target.label ?? "#\(target.index)"
+                        let allowed = await self.consent(SafetyGate.question(sensitive, utterance: promptText, language: self.languageCode))
+                        guard allowed, !Task.isCancelled else {
+                            self.counters["som-sensitive-refused", default: 0] += 1
+                            self.tell(self.languageCode == "fr" ? "D’accord, je ne touche pas au numéro \(index)." : self.languageCode == "es" ? "De acuerdo, no pulso el número \(index)." : "OK, I won't tap number \(index).")
+                            self.work = nil
+                            return
+                        }
+                    }
+                    let ok = await self.deliver([.tap(tapX, tapY)])
+                    self.history.append(["role": "user", "content": "The owner says: " + words + "\n(Mobile Dive tapped Set-of-Mark #\(index) in 0 tokens.)"])
+                    self.history.append(["role": "assistant", "content": ok ? "OK." : "Tap failed."])
+                    self.onStep?(ok ? .success : .failed)
+                    if !Task.isCancelled { self.workedAt = self.now; self.work = nil }
+                }
+                return true
+            case .staleFrame, .rotatedSurface:
+                counters["som-stale", default: 0] += 1
+                tell(languageCode == "fr" ? "L’écran a changé, numéros expirés." : languageCode == "es" ? "La pantalla cambió, números caducados." : "Screen changed, numbers expired.")
+                return true
+            case .notFound:
+                return false
+            }
+        }
+    }
+
+    // MARK: M5 Zero-Vision Shortcuts & a-Shell mini Bridge (0 tokens)
+
+    private func handleShortcutsBridge(_ words: String) -> Bool {
+        guard ShortcutsChoice.enabled, !line.waiting, let command = ShortcutsBridge.parse(words) else { return false }
+        guard let url = ShortcutsBridge.url(for: command) else { return false }
+        counters["bridge-command", default: 0] += 1
+        cancelActiveGesture()
+        work?.cancel()
+        let before = work
+        work = Task { [weak self] in
+            await before?.value
+            guard !Task.isCancelled, let self else { return }
+            if case .piloesFeedback(let confirmed, let missionId, let note) = command {
+                let id = missionId ?? "voice-\(Int(Date().timeIntervalSince1970))"
+                _ = MasterFeedbackStore.shared.recordHumanVote(
+                    missionId: id,
+                    attemptId: "voice-1",
+                    piloesPath: ["PILOES", "Voice"],
+                    intention: note ?? words,
+                    confirmed: confirmed,
+                    masterIntentionScore: MasterChoice.threshold,
+                    gestureConfidence: 1.0
+                )
+            }
+            let gate = ShortcutsBridge.requiresSafetyGate(command, enabled: SafetyChoice.enabled)
+            if gate.needsConfirm, let reason = gate.reason {
+                let allowed = await self.consent(ShortcutsBridge.confirmationQuestion(for: command, reason: reason, language: self.languageCode))
+                guard allowed, !Task.isCancelled else {
+                    self.counters["bridge-sensitive-refused", default: 0] += 1
+                    self.tell(self.languageCode == "fr" ? "D’accord, commande annulée." : self.languageCode == "es" ? "De acuerdo, comando cancelado." : "OK, command canceled.")
+                    self.work = nil
+                    return
+                }
+            }
+            let opened = await ShortcutsBridge.open(url)
+            self.history.append(["role": "user", "content": "The owner says: " + words + "\n(Mobile Dive launched zero-vision bridge in 0 tokens.)"])
+            self.history.append(["role": "assistant", "content": opened ? "OK." : "Bridge unavailable."])
+            self.onStep?(opened ? .success : .failed)
+            if !Task.isCancelled { self.workedAt = self.now; self.work = nil }
+        }
+        return true
     }
 
     // MARK: Named macros ("Regarde-moi faire")
