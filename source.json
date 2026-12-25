@@ -15,7 +15,18 @@
       "localizedDescription": "Fork 🕸️PI⛩️ de Mobile Dive sans extension PacketTunnel (utilise votre VPN WireGuard Loopback 10.7.0.1) et sans extension WidgetKit pour une signature simple sur Apple ID gratuit via SideStore ou siboot.",
       "iconURL": "https://raw.githubusercontent.com/powerintention/mobile-dive/main/iOS/App/Assets.xcassets/AppIcon.appiconset/Icon.png",
       "category": "utilities",
-      "versions": [],
+      "versions": [
+        {
+          "version": "1.0.1",
+          "buildVersion": "32",
+          "date": "2026-12-25T05:05:16Z",
+          "localizedDescription": "Mobile Dive PI 1.0.1 · build 32 (tag v1.0.1-pi-m1). Build Apple ID gratuit sans PacketTunnel ni WidgetKit, compatible VPN Loopback (10.7.0.1). SHA-256 589a96b6a6b018c99d4c045cfccf8cfc3f51c5443be921e26942fda43a1bae8b.",
+          "downloadURL": "https://github.com/powerintention/mobile-dive/releases/download/v1.0.1-pi-m1/MobileDive.ipa",
+          "size": 12715533,
+          "sha256": "589a96b6a6b018c99d4c045cfccf8cfc3f51c5443be921e26942fda43a1bae8b",
+          "minOSVersion": "27.0"
+        }
+      ],
       "appPermissions": {
         "entitlements": [],
         "privacy": {
