@@ -69,3 +69,31 @@ try j.erase()
 let empty = try Journal(path)
 precondition(empty.rows.isEmpty)
 print("M4 erase PASS")
+
+var middle = b
+middle.buttons = [Button(control:.expand,x:40,y:20)]
+var finish = middle
+finish.tick = 12
+finish.fullscreen = true
+let allowed: Set<Control> = [.pause,.expand]
+for i in 0..<5 {
+    try j.record(.pause,before:a,tapped:tap,after:middle,interrupted:false)
+    try j.record(.expand,before:middle,tapped:middle.buttons[0],after:finish,interrupted:false)
+    var chain = ReplayChain([.pause,.expand])!
+    let first = chain.next(a,tick:10,allowed:allowed,journal:j)
+    precondition(first != nil)
+    let early = chain.next(middle,tick:11,allowed:allowed,journal:j)
+    precondition(early == nil)
+    try chain.check(i == 1 ? a : middle,interrupted:i == 2,journal:&j)
+    var upcoming = middle
+    if i == 3 { upcoming.window = 2 }
+    let second = chain.next(upcoming,tick:11,allowed:i == 4 ? [.pause] : allowed,journal:j)
+    if i == 0 {
+        precondition(second != nil)
+        try chain.check(finish,interrupted:false,journal:&j)
+        precondition(chain.completed)
+    } else {
+        precondition(second == nil && chain.stopped && !chain.completed)
+    }
+}
+print("M4 PASS | pause + expand | prevented duplicate dispatch, failed step, interruption, window swap, permission withdrawal")

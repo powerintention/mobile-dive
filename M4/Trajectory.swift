@@ -96,3 +96,40 @@ struct Journal {
         return (b.x/frame.width,b.y/frame.height)
     }
 }
+
+// In-memory sequencing. Only one proposed gesture may be outstanding.
+// A new frame must independently confirm the result before advancing.
+struct ReplayChain {
+    private var remaining: [Control]
+    private var pending: (Control,Frame,Button)?
+    private var confirmed: Frame?
+    private(set) var stopped = false
+    var completed: Bool { !stopped && pending == nil && remaining.isEmpty }
+    init?(_ steps: [Control]) {
+        guard (1...5).contains(steps.count) else { return nil }
+        remaining = steps
+    }
+    mutating func stop() { stopped = true; pending = nil; confirmed = nil }
+    mutating func next(_ f: Frame, tick: Double, allowed: Set<Control>, journal: Journal) -> (Double,Double)? {
+        guard !stopped, pending == nil, let c = remaining.first else { return nil }
+        if let prior = confirmed {
+            guard prior.sameSurface(f), prior.playing == f.playing, prior.fullscreen == f.fullscreen,
+                  f.tick >= prior.tick, f.tick-prior.tick <= 3 else { stop(); return nil }
+        }
+        guard let tap = f.target(c), let xy = journal.replay(c,frame:f,tick:tick,permitted:allowed.contains(c)) else {
+            stop(); return nil
+        }
+        pending = (c,f,tap)
+        return xy
+    }
+    mutating func check(_ after: Frame, interrupted: Bool, journal: inout Journal) throws {
+        guard !stopped, let (c,before,tap) = pending else { stop(); return }
+        pending = nil
+        do {
+            guard try journal.record(c,before:before,tapped:tap,after:after,interrupted:interrupted)
+            else { stop(); return }
+        } catch { stop(); throw error }
+        confirmed = after
+        remaining.removeFirst()
+    }
+}
