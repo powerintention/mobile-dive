@@ -4,6 +4,11 @@ import UIKit
 extension RouterSetup {
     /// The chosen model, counting the way its owner said.
     var fitted: RouterModel {
+        if isEmbeddedGGUF {
+            let id = embeddedGGUF.displayModelName
+            return RouterModel(id: id, name: id, maker: "GGUF embarqué",
+                               pixels: false, chains: nil, reasoning: nil, extra: nil)
+        }
         if isLocal {
             let id = local.effectiveModel
             return RouterModel(id: id, name: id, maker: "Local server",
@@ -38,6 +43,12 @@ enum RouterProbe {
     private static let target = (column: 2, row: 1), columns = 3, rows = 4
 
     static func run(_ setup: RouterSetup) async -> Outcome {
+        if setup.isEmbeddedGGUF {
+            let start = ContinuousClock.now
+            let res = await EmbeddedGGUFEngine.shared.runSanityTest(config: setup.embeddedGGUF)
+            let spent = (ContinuousClock.now - start) / .seconds(1)
+            return res.ok ? .hit(seconds: spent) : .failed(res.errorMessage ?? "Test GGUF échoué.")
+        }
         let url: URL
         let key: String?
         if setup.isLocal {

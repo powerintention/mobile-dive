@@ -26,7 +26,7 @@ targets:
       base:
         TARGETED_DEVICE_FAMILY: "1,2"
         PRODUCT_BUNDLE_IDENTIFIER: io.github.powerintention.mobiledive
-        SWIFT_ACTIVE_COMPILATION_CONDITIONS: "$(inherited) DIVE_FLIGHT DIVE_EXTERNAL_VPN"
+        SWIFT_ACTIVE_COMPILATION_CONDITIONS: "$(inherited) DIVE_FLIGHT DIVE_EXTERNAL_VPN DIVE_EMBEDDED_GGUF"
         SWIFT_OBJC_BRIDGING_HEADER: App/Bridge.h
         LIBRARY_SEARCH_PATHS: "$(inherited) $(SRCROOT)"
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
@@ -70,6 +70,9 @@ targets:
       - sdk: Security.framework
       - sdk: Speech.framework
       - framework: WebRTC.xcframework
+        embed: true
+        codeSign: true
+      - framework: llama.xcframework
         embed: true
         codeSign: true
       - framework: libroamrun_device.a

@@ -1,4 +1,5 @@
 import SwiftUI
+import UniformTypeIdentifiers
 
 /// Who runs the phone, and the choices that change how. Everything applies from
 /// the next call.
@@ -62,14 +63,28 @@ private struct MixSections: View {
         FlightSection(title: "Provider") {
             Picker("Provider", selection: $setup.provider) {
                 ForEach(RouterProvider.allCases) { option in
-                    Text(option.name).tag(option)
+                    Text(option.shortName).tag(option)
                 }
             }
             .pickerStyle(.segmented)
             .padding(.horizontal, 18).padding(.vertical, 12)
             .accessibilityIdentifier("ai.provider")
         }
-        if setup.isLocal {
+        if setup.isEmbeddedGGUF {
+            EmbeddedGGUFSection(setup: $setup)
+            FlightSection {
+                NavigationLink { EarsPage(ears: $setup.ears) } label: {
+                    FlightRow(title: "Hears you", note: "\(EarsChoice.isLocal ? EarsChoice.local.name : setup.ears.name)", icon: "ear.fill", hue: .rose) { RowArrow() }
+                }
+                .buttonStyle(RowButton()).accessibilityIdentifier("ai.ears")
+                NavigationLink { AdvancedPage(setup: $setup) } label: {
+                    FlightRow(title: "Advanced", note: setup.changes == 0 ? nil : "\(setup.changes) changed",
+                        icon: "slider.horizontal.3", hue: .lilac) { RowArrow() }
+                }
+                .buttonStyle(RowButton()).accessibilityIdentifier("ai.advanced")
+            }
+            Text(embeddedGGUFFooter).modifier(SmallPrint())
+        } else if setup.isLocal {
             LocalEndpointSection(setup: $setup)
             FlightSection {
                 NavigationLink { EarsPage(ears: $setup.ears) } label: {
@@ -126,6 +141,11 @@ private struct MixSections: View {
     private var localFooter: LocalizedStringKey {
         let voice = EarsChoice.isLocal ? "On-device dictation hears you." : "ElevenLabs hears you."
         return "\(voice) Your local server (\(setup.local.effectiveModel)) sees your screen. No OpenRouter key needed."
+    }
+    private var embeddedGGUFFooter: LocalizedStringKey {
+        let voice = EarsChoice.isLocal ? "Dictée locale (0 €)" : setup.ears.name
+        let mode = setup.embeddedGGUF.visionMode.frenchBadge
+        return "\(voice) + GGUF embarqué (\(mode)) · 100 % hors ligne, 0 €, jamais coupé en arrière-plan par iPadOS."
     }
     private var footer: LocalizedStringKey? {
         if setup.hands.passed == nil { return "Not tested by us." }
@@ -388,6 +408,240 @@ private struct LocalEndpointSection: View {
                 probeState = .said("Answered, but missed target. Check vision & tools.", good: false)
             case .failed(let why):
                 probeState = .said(why, good: false)
+            }
+        }
+    }
+}
+
+/// On-device embedded GGUF model & optional .mmproj vision projector configuration (M6).
+private struct EmbeddedGGUFSection: View {
+    @Binding var setup: RouterSetup
+    @State private var pickingModel = false
+    @State private var pickingMMProj = false
+    @State private var importError: String?
+    @State private var testState = TestState.idle
+    @State private var testTask: Task<Void, Never>?
+
+    private enum TestState: Equatable {
+        case idle
+        case testing
+        case done(message: String, good: Bool)
+    }
+
+    private var store: EmbeddedGGUFStore { .shared }
+    private var modelURL: URL? { store.resolveModelURL(for: setup.embeddedGGUF) }
+    private var mmprojURL: URL? { store.resolveMMProjURL(for: setup.embeddedGGUF) }
+    private var budget: GGUFRAMBudget? { store.budget(for: setup.embeddedGGUF) }
+
+    var body: some View {
+        FlightSection(title: "GGUF local (embarqué)", footer: sectionFooter, inset: 18) {
+            // 1. Modèle .gguf picker row
+            VStack(alignment: .leading, spacing: 6) {
+                HStack(spacing: 10) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Modèle .gguf")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(FlightPalette.detail)
+                        Text(modelLabel)
+                            .font(.subheadline.monospaced())
+                            .foregroundStyle(modelURL != nil ? FlightPalette.ink : FlightPalette.detail)
+                            .lineLimit(2)
+                    }
+                    Spacer()
+                    Button(modelURL == nil ? "Choisir .gguf" : "Changer") {
+                        importError = nil
+                        pickingModel = true
+                    }
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(FlightPalette.action)
+                    .accessibilityIdentifier("ai.gguf.pickModel")
+                    if modelURL != nil {
+                        Button("Retirer") {
+                            let old = setup.embeddedGGUF.modelFileName
+                            setup.embeddedGGUF.modelFileName = nil
+                            store.removeFile(named: old)
+                            testState = .idle
+                            Task { await EmbeddedGGUFEngine.shared.unload() }
+                        }
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(FlightPalette.detail)
+                        .accessibilityIdentifier("ai.gguf.removeModel")
+                    }
+                }
+            }
+            .padding(.horizontal, 18).padding(.vertical, 12)
+
+            // 2. Projecteur Vision .mmproj (optionnel)
+            VStack(alignment: .leading, spacing: 6) {
+                HStack(spacing: 10) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Projecteur Vision .mmproj (optionnel)")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(FlightPalette.detail)
+                        Text(mmprojLabel)
+                            .font(.subheadline.monospaced())
+                            .foregroundStyle(mmprojURL != nil ? FlightPalette.ink : FlightPalette.detail)
+                            .lineLimit(2)
+                    }
+                    Spacer()
+                    Button(mmprojURL == nil ? "Choisir .mmproj" : "Changer") {
+                        importError = nil
+                        pickingMMProj = true
+                    }
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(FlightPalette.action)
+                    .accessibilityIdentifier("ai.gguf.pickMMProj")
+                    if mmprojURL != nil {
+                        Button("Retirer") {
+                            let old = setup.embeddedGGUF.mmprojFileName
+                            setup.embeddedGGUF.mmprojFileName = nil
+                            store.removeFile(named: old)
+                            testState = .idle
+                            Task { await EmbeddedGGUFEngine.shared.unload() }
+                        }
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(FlightPalette.detail)
+                        .accessibilityIdentifier("ai.gguf.removeMMProj")
+                    }
+                }
+            }
+            .padding(.horizontal, 18).padding(.vertical, 12)
+
+            // 3. Vision mode & RAM Budget Guard
+            VStack(alignment: .leading, spacing: 4) {
+                Text("Mode : \(setup.embeddedGGUF.visionMode.frenchBadge)")
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(FlightPalette.sea)
+                if let b = budget {
+                    Text("\(b.profile.frenchLabel) · ~\(GGUFRAMBudget.formatGiB(b.estimatedPeakBytes)) / \(GGUFRAMBudget.formatGiB(b.safeCeilingBytes)) · n_ctx=\(b.recommendedCtx) · Metal GPU")
+                        .font(.caption)
+                        .foregroundStyle(FlightPalette.detail)
+                    if let warning = b.status.warningMessage {
+                        Text(warning)
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(b.status.isBlocked ? Color.red : Color.orange)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                } else {
+                    Text("Importe un fichier .gguf depuis Fichiers (ex. Qwen3.5-4B-Q4_K_M.gguf ou gemma-4-E4B-Q4_K_M.gguf).")
+                        .font(.caption)
+                        .foregroundStyle(FlightPalette.detail)
+                }
+                if let importError {
+                    Text(importError)
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(Color.red)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+            .padding(.horizontal, 18).padding(.vertical, 10)
+
+            // 4. Tester le modèle button
+            HStack(spacing: 10) {
+                testStatusLabel
+                    .font(.subheadline)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                if testState == .testing {
+                    ProgressView()
+                } else {
+                    Button("Tester le modèle", action: runSanityTest)
+                        .font(.body.weight(.semibold))
+                        .foregroundStyle(FlightPalette.action)
+                        .disabled(modelURL == nil || budget?.status.isBlocked == true)
+                        .accessibilityIdentifier("ai.gguf.test")
+                }
+            }
+            .padding(.horizontal, 18).padding(.vertical, 10).frame(minHeight: 52)
+        }
+        .fileImporter(
+            isPresented: $pickingModel,
+            allowedContentTypes: [.data, .item],
+            allowsMultipleSelection: false
+        ) { result in
+            handleImport(result, isMMProj: false)
+        }
+        .fileImporter(
+            isPresented: $pickingMMProj,
+            allowedContentTypes: [.data, .item],
+            allowsMultipleSelection: false
+        ) { result in
+            handleImport(result, isMMProj: true)
+        }
+        .onDisappear { testTask?.cancel() }
+    }
+
+    private var modelLabel: String {
+        if let url = modelURL {
+            return "\(url.lastPathComponent) (\(GGUFRAMBudget.formatGiB(store.fileSize(at: url))))"
+        }
+        return "Aucun fichier .gguf importé"
+    }
+
+    private var mmprojLabel: String {
+        if let url = mmprojURL {
+            return "\(url.lastPathComponent) (\(GGUFRAMBudget.formatGiB(store.fileSize(at: url))))"
+        }
+        return "Non défini · repli automatique OCR texte local"
+    }
+
+    private var sectionFooter: LocalizedStringKey {
+        "Les fichiers .gguf/.mmproj sont vérifiés (en-tête GGUF) et stockés dans l’app. Sans .mmproj, Mobile Dive utilise l’OCR Vision local sur l’écran."
+    }
+
+    private var testStatusLabel: Text {
+        switch testState {
+        case .idle:
+            if modelURL == nil {
+                return Text("Choisis un modèle .gguf pour activer le mode hors ligne.").foregroundStyle(FlightPalette.detail)
+            }
+            if budget?.status.isBlocked == true {
+                return Text("Modèle au-dessus du budget RAM sûr.").foregroundStyle(Color.red)
+            }
+            return Text("Prêt · 0 € · aucune clé API requise").foregroundStyle(FlightPalette.sea)
+        case .testing:
+            return Text("Chargement Metal & test 1 jeton…").foregroundStyle(FlightPalette.detail)
+        case .done(let message, let good):
+            return Text(message).foregroundStyle(good ? FlightPalette.sea : FlightPalette.ink)
+        }
+    }
+
+    private func handleImport(_ result: Result<[URL], Error>, isMMProj: Bool) {
+        switch result {
+        case .failure(let error):
+            importError = error.localizedDescription
+        case .success(let urls):
+            guard let source = urls.first else { return }
+            do {
+                let imported = isMMProj
+                    ? try store.importMMProj(from: source)
+                    : try store.importModel(from: source)
+                if isMMProj {
+                    setup.embeddedGGUF.mmprojFileName = imported.fileName
+                } else {
+                    setup.embeddedGGUF.modelFileName = imported.fileName
+                }
+                importError = nil
+                testState = .idle
+                Task { await EmbeddedGGUFEngine.shared.unload() }
+            } catch {
+                importError = error.localizedDescription
+            }
+        }
+    }
+
+    private func runSanityTest() {
+        testState = .testing
+        let snapshot = setup.embeddedGGUF
+        testTask?.cancel()
+        testTask = Task {
+            let res = await EmbeddedGGUFEngine.shared.runSanityTest(config: snapshot)
+            guard !Task.isCancelled else { return }
+            if res.ok {
+                let tps = String(format: "%.1f", res.tokensPerSecond)
+                testState = .done(message: "OK · \(tps) tok/s · \(res.visionMode.frenchBadge)", good: true)
+            } else {
+                testState = .done(message: res.errorMessage ?? "Test GGUF échoué.", good: false)
             }
         }
     }

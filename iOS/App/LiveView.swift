@@ -454,7 +454,9 @@ struct LiveView: View {
                 Text("Independent app. Sign-in may say Codex.")
             } else if idle && !micDenied {
                 Text(model.brain.routed
-                    ? (RouterSetup.saved.isLocal
+                    ? (RouterSetup.saved.isEmbeddedGGUF
+                        ? "GGUF embarqué (\(RouterSetup.saved.activeModelName)) tourne 100 % hors ligne sur cet appareil · \(RouterSetup.saved.embeddedGGUF.visionMode.frenchBadge)."
+                        : RouterSetup.saved.isLocal
                         ? "Local server (\(RouterSetup.saved.activeModelName)) gets your screen and \(EarsChoice.isLocal ? "on-device dictation" : "ElevenLabs") your voice during a call."
                         : "\(RouterSetup.saved.hands.maker) gets your screen and \(EarsChoice.isLocal ? "on-device dictation" : "ElevenLabs") your voice during a call.")
                     : "OpenAI sees your screen and hears you during a call.")

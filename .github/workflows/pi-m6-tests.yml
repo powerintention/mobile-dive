@@ -1,0 +1,53 @@
+name: M6 Embedded GGUF logic tests (Swift 6, Linux)
+on:
+  push:
+    branches: [feat/m6-embedded-gguf]
+permissions:
+  contents: read
+jobs:
+  m6-logic:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Compile and run all 212 preserved M4 tests under Swift 6
+        run: |
+          swift --version
+          swiftc -swift-version 6 -warnings-as-errors \
+            iOS/App/TrajectoryCore.swift iOS/App/FrameDelta.swift iOS/App/TrajectoryStore.swift \
+            Tests/M4Logic/main.swift -o "$RUNNER_TEMP/m4-logic"
+          "$RUNNER_TEMP/m4-logic"
+      - name: Compile and run all 321 preserved M5 PILOES MVP tests under Swift 6
+        run: |
+          swiftc -swift-version 6 -warnings-as-errors \
+            iOS/App/TrajectoryCore.swift iOS/App/FrameDelta.swift iOS/App/TrajectoryStore.swift \
+            iOS/App/MasterMissionCore.swift iOS/App/ShortcutsBridge.swift iOS/App/SetOfMark.swift \
+            Tests/M5Logic/main.swift -o "$RUNNER_TEMP/m5-logic"
+          "$RUNNER_TEMP/m5-logic"
+      - name: Compile and run M6 Embedded GGUF logic tests under Swift 6
+        run: |
+          swiftc -swift-version 6 -warnings-as-errors \
+            iOS/App/EmbeddedGGUFStore.swift iOS/App/EmbeddedGGUFEngine.swift \
+            Tests/M6Logic/main.swift -o "$RUNNER_TEMP/m6-logic"
+          "$RUNNER_TEMP/m6-logic"
+      - name: Check preserved M1-M6 build guarantees
+        run: |
+          grep -q 'TARGETED_DEVICE_FAMILY: "1,2"' iOS/project.yml
+          grep -q 'DIVE_EXTERNAL_VPN' iOS/project.yml
+          grep -q 'DIVE_EMBEDDED_GGUF' iOS/project.yml
+          grep -q 'llama.xcframework' iOS/project.yml
+          grep -q 'NSAllowsLocalNetworking: true' iOS/project.yml
+          grep -q 'LSApplicationQueriesSchemes: \[shortcuts, ashell\]' iOS/project.yml
+          if grep -q 'appex' iOS/project.yml; then echo "unexpected appex in project.yml"; exit 1; fi
+          for f in LocalEars VoiceChoice FrameDelta TrajectoryStore TrajectoryCore MasterMissionCore ShortcutsBridge SetOfMark EmbeddedGGUFStore EmbeddedGGUFEngine; do
+            test -f "iOS/App/$f.swift" || { echo "missing iOS/App/$f.swift"; exit 1; }
+          done
+          for symbol in LocalEars LocalEndpoint FrameDelta TrajectoryStore ReplayChain SafetyGate MacroVoice DualScoreGate MasterFeedbackStore ShortcutsBridge SetOfMarkRegistry EmbeddedGGUFStore EmbeddedGGUFEngine GGUFRAMBudget GGUFHeaderInfo EmbeddedGGUFActionParser; do
+            grep -rq "$symbol" iOS/App || { echo "missing $symbol"; exit 1; }
+          done
+          grep -q 'maxHold=3.0' iOS/App/Channel.swift
+          grep -q 'maxDrag=0.65' iOS/App/Channel.swift
+          grep -q '1575601ad1f097c7f301b9b342842203a3c3e32a5409ffe65fe4145ec62177db' Tools/prepare-media.sh
+          echo "M1-M6 guarantees present"

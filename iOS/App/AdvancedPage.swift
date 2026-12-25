@@ -57,7 +57,7 @@ private struct OwnModel: View {
     @FocusState private var writing: Bool
     private enum Note: Equatable { case none, looking, testing, unknown, said(LocalizedStringKey, good: Bool) }
     private var typed: String { name.trimmingCharacters(in: .whitespacesAndNewlines) }
-    private var currentId: String { setup.isLocal ? setup.local.effectiveModel : setup.hands.id }
+    private var currentId: String { setup.isEmbeddedGGUF ? setup.embeddedGGUF.displayModelName : (setup.isLocal ? setup.local.effectiveModel : setup.hands.id) }
     private var fresh: Bool { !typed.isEmpty && typed != currentId }
 
     var body: some View {

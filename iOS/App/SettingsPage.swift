@@ -49,10 +49,10 @@ struct SettingsPage: View {
                 Status(title: "This iPhone", icon: "iphone", hue: .sky, state: paired ? "Paired" : "Pair", good: paired,
                     id: "settings.pair") { go(.pair) }
                 Button { choosing = true } label: {
-                    FlightRow(title: "Your AI", note: "\(brain.routed ? (mix.isLocal ? "Local · \(mix.activeModelName)" : "Your own mix with \(mix.hands.name)") : "Skydive by OpenAI")", icon: "sparkles", hue: .lilac) { RowArrow() }
+                    FlightRow(title: "Your AI", note: "\(brain.routed ? (mix.isEmbeddedGGUF ? "GGUF · \(mix.activeModelName)" : mix.isLocal ? "Local · \(mix.activeModelName)" : "Your own mix with \(mix.hands.name)") : "Skydive by OpenAI")", icon: "sparkles", hue: .lilac) { RowArrow() }
                 }
                 .buttonStyle(RowButton()).accessibilityIdentifier("settings.brain")
-                Status(title: LocalizedStringKey(brain.routed && mix.isLocal ? "Local server" : brain.account), icon: "person.fill", hue: .mint, state: signedIn ? "Connected" : "Connect", good: signedIn,
+                Status(title: LocalizedStringKey(brain.routed ? (mix.isEmbeddedGGUF ? "GGUF embarqué" : mix.isLocal ? "Local server" : brain.account) : brain.account), icon: "person.fill", hue: .mint, state: signedIn ? "Connected" : "Connect", good: signedIn,
                     id: "account") { go(canSignIn ? .signIn : paired ? .guide : .pair) }
                 Status(title: "Microphone", note: microphone == .undetermined ? "iOS asks when you start your first call" : nil,
                     icon: "mic.fill", hue: .rose, state: microphone == .granted ? "On" : microphone == .denied ? "Turn on" : nil,

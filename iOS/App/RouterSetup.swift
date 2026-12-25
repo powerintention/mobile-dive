@@ -56,13 +56,28 @@ struct RouterTuning: Codable, Equatable, Sendable {
     }
 }
 
-/// Where vision-model requests are sent: OpenRouter (cloud / BYOK) or a local
-/// OpenAI-compatible server (e.g. llama.cpp, MLX-VLM, Ollama, LM Studio).
+/// Where vision-model requests are sent: OpenRouter (cloud / BYOK), a local
+/// OpenAI-compatible server, or the embedded on-device GGUF engine (100% offline).
 enum RouterProvider: String, Codable, CaseIterable, Identifiable, Sendable {
     case openRouter
     case local
+    case embeddedGGUF
     var id: String { rawValue }
-    var name: String { self == .local ? "Local (OpenAI-compatible)" : "OpenRouter" }
+    var name: String {
+        switch self {
+        case .openRouter: return "OpenRouter"
+        case .local: return "Local (OpenAI-compatible)"
+        case .embeddedGGUF: return "GGUF local (embarqué)"
+        }
+    }
+    /// Compact label for segmented picker on narrow screens.
+    var shortName: String {
+        switch self {
+        case .openRouter: return "OpenRouter"
+        case .local: return "Serveur local"
+        case .embeddedGGUF: return "GGUF embarqué"
+        }
+    }
 }
 
 /// Settings for a local or LAN OpenAI-compatible server running GGUF / VLM models.
@@ -144,6 +159,7 @@ struct RouterSetup: Codable, Equatable, Sendable {
     /// Optional provider fields so setups saved by earlier builds still decode cleanly.
     private var backend: RouterProvider?
     private var localEndpoint: LocalEndpoint?
+    private var ggufConfig: EmbeddedGGUFConfig?
     var provider: RouterProvider {
         get { backend ?? .openRouter }
         set { backend = newValue == .openRouter ? nil : newValue }
@@ -152,12 +168,30 @@ struct RouterSetup: Codable, Equatable, Sendable {
         get { localEndpoint ?? LocalEndpoint() }
         set { localEndpoint = newValue == LocalEndpoint() ? nil : newValue }
     }
+    var embeddedGGUF: EmbeddedGGUFConfig {
+        get { ggufConfig ?? EmbeddedGGUFConfig() }
+        set { ggufConfig = newValue == EmbeddedGGUFConfig() ? nil : newValue }
+    }
     var isLocal: Bool { provider == .local }
-    var localReady: Bool { isLocal && local.isValid }
-    var activeModelName: String { isLocal ? local.effectiveModel : hands.name }
-    var activeMakerName: String { isLocal ? "Local server" : hands.maker }
+    var isEmbeddedGGUF: Bool { provider == .embeddedGGUF }
+    var embeddedGGUFReady: Bool { isEmbeddedGGUF && embeddedGGUF.isValid }
+    var localReady: Bool { (isLocal && local.isValid) || embeddedGGUFReady }
+    var activeModelName: String {
+        switch provider {
+        case .openRouter: return hands.name
+        case .local: return local.effectiveModel
+        case .embeddedGGUF: return embeddedGGUF.displayModelName
+        }
+    }
+    var activeMakerName: String {
+        switch provider {
+        case .openRouter: return hands.maker
+        case .local: return "Local server"
+        case .embeddedGGUF: return "GGUF embarqué (hors ligne)"
+        }
+    }
     /// Timeout adapted to local inference (90 s) vs OpenRouter cloud (20 s).
-    var requestTimeout: TimeInterval { isLocal ? 90 : 20 }
+    var requestTimeout: TimeInterval { (isLocal || isEmbeddedGGUF) ? 90 : 20 }
 
     static let openRouterCompletionsURL = URL(string: "https://openrouter.ai/api/v1/chat/completions")!
 

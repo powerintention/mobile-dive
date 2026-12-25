@@ -76,7 +76,13 @@ import Foundation
     func connect(account: GlideAccount, capture: PhoneCapture, earlier: String?) async throws {
         let localEars = EarsChoice.isLocal
         let savedRouterKey = RouterVault.read()
-        if setup.isLocal {
+        if setup.isEmbeddedGGUF {
+            guard setup.embeddedGGUF.isValid,
+                  EmbeddedGGUFStore.shared.resolveModelURL(for: setup.embeddedGGUF) != nil else {
+                throw GlideError.account("Sélectionne un fichier .gguf dans Your AI → GGUF local (embarqué).")
+            }
+            self.key = ""
+        } else if setup.isLocal {
             guard setup.local.isValid else {
                 throw GlideError.account("URL du serveur local invalide. Vérifiez Your AI. / Invalid local server URL. Check Your AI.")
             }
@@ -1167,6 +1173,9 @@ import Foundation
     /// With `watch`, a screen that moves on ends this with `Moved`, so a new
     /// picture can go out at once instead of an answer to an old one.
     private func ask(_ messages: [[String: Any]], watch: Bool) throws -> AsyncThrowingStream<Piece, Error> {
+        if setup.isEmbeddedGGUF {
+            return askEmbeddedGGUF(messages, watch: watch)
+        }
         let endpoint = try setup.chatCompletionsURL()
         let isLocal = setup.isLocal
         var request = URLRequest(url: endpoint, timeoutInterval: setup.requestTimeout)
@@ -1267,8 +1276,78 @@ import Foundation
             }
         }
     }
+    /// Runs one on-device GGUF turn (zero network, zero API key) and yields a standard Piece
+    /// so SafetyGate, MasterDecision, PostActionVerifier and SpokenReply work identically.
+    private func askEmbeddedGGUF(_ messages: [[String: Any]], watch: Bool) -> AsyncThrowingStream<Piece, Error> {
+        let looked = seen, started = now
+        let config = setup.embeddedGGUF
+        let temperature = setup.tuning.temperature ?? 0.0
+        let ownerNote = setup.tuning.words
+        let langInstruction = VoiceLanguage.current.instruction
+        let cancellation = EmbeddedGGUFCancellationToken()
+
+        return AsyncThrowingStream { feed in
+            var chosen = false
+            let worker = Task { @MainActor [weak self] in
+                do {
+                    let result = try await EmbeddedGGUFEngine.shared.inferAction(
+                        messages: messages,
+                        config: config,
+                        languageInstruction: langInstruction,
+                        ownerNote: ownerNote,
+                        temperature: temperature,
+                        cancellation: cancellation
+                    )
+                    guard !cancellation.isCancelled else { feed.finish(); return }
+                    chosen = true
+                    let callID = "gguf-" + UUID().uuidString.prefix(8)
+                    var piece = Piece(text: nil)
+                    piece.calls = [
+                        Piece.Call(
+                            index: 0,
+                            id: String(callID),
+                            name: result.action.toolName,
+                            arguments: result.action.argumentsJSON
+                        )
+                    ]
+                    self?.timings.append(String(format: "gguf %@ %.1f tok/s", result.visionMode.frenchBadge, result.tokensPerSecond))
+                    feed.yield(piece)
+                    feed.finish()
+                } catch is CancellationError {
+                    feed.finish()
+                } catch EmbeddedGGUFError.cancelled {
+                    feed.finish()
+                } catch {
+                    feed.finish(throwing: error)
+                }
+            }
+            let guardian = Task { @MainActor [weak self] in
+                while watch, !chosen, !Task.isCancelled, let self {
+                    if changedAt > started - 0.05, now - changedAt >= 0.12, ScreenPatch.differs(looked, seen) {
+                        cancellation.cancel()
+                        feed.finish(throwing: Moved())
+                        return
+                    }
+                    try? await Task.sleep(for: .milliseconds(30))
+                }
+            }
+            feed.onTermination = { _ in
+                cancellation.cancel()
+                worker.cancel()
+                guardian.cancel()
+            }
+        }
+    }
+
     /// Opens the connection before the first request needs it.
     private func warm() {
+        if setup.isEmbeddedGGUF {
+            let config = setup.embeddedGGUF
+            Task.detached(priority: .utility) {
+                await EmbeddedGGUFEngine.shared.warm(config: config)
+            }
+            return
+        }
         let url: URL?
         if setup.isLocal {
             url = setup.local.modelsURL

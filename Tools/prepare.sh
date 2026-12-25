@@ -13,6 +13,7 @@ rsync -a --delete iOS/Controls/ "$src/Controls/"
 rsync -a --delete --exclude .build --exclude .swiftpm iOS/Voice/ "$src/Voice/"
 cp iOS/{project.yml,Flight.entitlements} "$src/"
 ln -sfn "$repo/build/SDK/WebRTC.xcframework" "$src/WebRTC.xcframework"
+ln -sfn "$repo/build/SDK/llama.xcframework" "$src/llama.xcframework"
 rsync -a --delete "$vendor/" "$d/engine/"
 cd "$d/engine/RoamRun/RoamRunDevice"
 sed -i '' '/^\[dependencies\]$/a\
