@@ -56,6 +56,69 @@ struct RouterTuning: Codable, Equatable, Sendable {
     }
 }
 
+/// Where vision-model requests are sent: OpenRouter (cloud / BYOK) or a local
+/// OpenAI-compatible server (e.g. llama.cpp, MLX-VLM, Ollama, LM Studio).
+enum RouterProvider: String, Codable, CaseIterable, Identifiable, Sendable {
+    case openRouter
+    case local
+    var id: String { rawValue }
+    var name: String { self == .local ? "Local (OpenAI-compatible)" : "OpenRouter" }
+}
+
+/// Settings for a local or LAN OpenAI-compatible server running GGUF / VLM models.
+struct LocalEndpoint: Codable, Equatable, Sendable {
+    static let defaultURL = "http://127.0.0.1:8080/v1"
+    static let defaultModel = "local-model"
+    static let suggestedModels = ["local-model", "LFM3-VL-2B", "Qwen3.5-4B", "gemma-4-E2B", "gemma-4-E4B"]
+
+    var baseURL: String = defaultURL
+    var model: String = defaultModel
+    /// Optional API key. When empty, no Authorization header is sent.
+    var apiKey: String = ""
+
+    /// Normalizes a user-entered base URL to the `/chat/completions` endpoint.
+    /// Accepts `http://127.0.0.1:8080`, `http://127.0.0.1:8080/v1`,
+    /// `http://192.168.1.20:8080/v1/`, or a full `.../chat/completions` URL.
+    var completionsURL: URL? {
+        let trimmed = baseURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        var raw = trimmed
+        if !raw.contains("://") { raw = "http://" + raw }
+        while raw.hasSuffix("/") { raw.removeLast() }
+        guard let parsed = URL(string: raw),
+              let scheme = parsed.scheme?.lowercased(), (scheme == "http" || scheme == "https"),
+              let host = parsed.host, !host.isEmpty else { return nil }
+        let lower = raw.lowercased()
+        if lower.hasSuffix("/chat/completions") {
+            return URL(string: raw)
+        }
+        if lower.hasSuffix("/v1") {
+            return URL(string: raw + "/chat/completions")
+        }
+        return URL(string: raw + "/v1/chat/completions")
+    }
+
+    /// Matching `/models` endpoint for connection warming.
+    var modelsURL: URL? {
+        guard let url = completionsURL else { return nil }
+        let s = url.absoluteString
+        guard s.lowercased().hasSuffix("/chat/completions") else { return nil }
+        return URL(string: String(s.dropLast("/chat/completions".count)) + "/models")
+    }
+
+    var effectiveModel: String {
+        let m = model.trimmingCharacters(in: .whitespacesAndNewlines)
+        return m.isEmpty ? Self.defaultModel : m
+    }
+
+    var effectiveKey: String? {
+        let k = apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
+        return k.isEmpty ? nil : k
+    }
+
+    var isValid: Bool { completionsURL != nil }
+}
+
 /// What listens, what acts and how eager both are.
 struct RouterSetup: Codable, Equatable, Sendable {
     enum Ears: String, Codable, CaseIterable, Identifiable, Sendable {
@@ -70,7 +133,7 @@ struct RouterSetup: Codable, Equatable, Sendable {
     /// Think as soon as the owner seems to have finished, and open a named app
     /// while they are still talking.
     var eager = true
-    /// Do "Open Maps" or "Go home" without a model.
+    /// Do "Open Maps", "Ouvre Plans" or "Go home" without a model.
     var instant = true
     /// Optional, so a setup saved by an earlier build still opens.
     private var tuned: RouterTuning?
@@ -78,6 +141,36 @@ struct RouterSetup: Codable, Equatable, Sendable {
         get { tuned ?? RouterTuning() }
         set { tuned = newValue == RouterTuning() ? nil : newValue }
     }
+    /// Optional provider fields so setups saved by earlier builds still decode cleanly.
+    private var backend: RouterProvider?
+    private var localEndpoint: LocalEndpoint?
+    var provider: RouterProvider {
+        get { backend ?? .openRouter }
+        set { backend = newValue == .openRouter ? nil : newValue }
+    }
+    var local: LocalEndpoint {
+        get { localEndpoint ?? LocalEndpoint() }
+        set { localEndpoint = newValue == LocalEndpoint() ? nil : newValue }
+    }
+    var isLocal: Bool { provider == .local }
+    var localReady: Bool { isLocal && local.isValid }
+    var activeModelName: String { isLocal ? local.effectiveModel : hands.name }
+    var activeMakerName: String { isLocal ? "Local server" : hands.maker }
+    /// Timeout adapted to local inference (90 s) vs OpenRouter cloud (20 s).
+    var requestTimeout: TimeInterval { isLocal ? 90 : 20 }
+
+    static let openRouterCompletionsURL = URL(string: "https://openrouter.ai/api/v1/chat/completions")!
+
+    func chatCompletionsURL() throws -> URL {
+        if isLocal {
+            guard let url = local.completionsURL else {
+                throw GlideError.account("URL du serveur local invalide. Vérifiez Your AI. / Invalid local server URL. Check Your AI.")
+            }
+            return url
+        }
+        return Self.openRouterCompletionsURL
+    }
+
     init(hands: RouterModel) { self.hands = hands }
     /// How many of the settings under Advanced its owner has changed.
     var changes: Int { tuning.changes + (eager ? 0 : 1) + (instant ? 0 : 1) }
@@ -85,21 +178,33 @@ struct RouterSetup: Codable, Equatable, Sendable {
     /// Everything in a request but its words, picture and tools.
     func options(for hands: RouterModel) -> [String: Any] {
         var body: [String: Any] = [
-            "model": hands.id, "stream": true, "temperature": tuning.temperature ?? 0, "max_tokens": 1200, "tool_choice": "auto",
-            "provider": ["sort": "latency", "data_collection": "deny"], "usage": ["include": true],
+            "model": isLocal ? local.effectiveModel : hands.id,
+            "stream": true,
+            "temperature": tuning.temperature ?? 0,
+            "max_tokens": 1200,
+            "tool_choice": "auto",
         ]
+        if !isLocal {
+            body["provider"] = ["sort": "latency", "data_collection": "deny"]
+            body["usage"] = ["include": true]
+        }
         func add(_ json: String?) {
             for (key, value) in RouterTuning.object(json) ?? [:] where !["messages", "tools", "stream"].contains(key) {
+                if isLocal, key == "provider" { continue }
                 // Naming a provider shouldn't lose the rest of our rules for them.
                 if key == "provider", let old = body[key] as? [String: Any], let new = value as? [String: Any] { body[key] = old.merging(new) { $1 } } else { body[key] = value }
             }
         }
-        add(hands.extra)
-        body["reasoning"] = RouterTuning.object(hands.reasoning)
-        if let thinking = tuning.thinking {
-            body["reasoning"] = ["effort": thinking == .off ? "none" : thinking.rawValue]
-            // Thoughts count toward the length of an answer.
-            if [.medium, .high].contains(thinking) { body["max_tokens"] = 8000 }
+        if !isLocal {
+            add(hands.extra)
+            body["reasoning"] = RouterTuning.object(hands.reasoning)
+            if let thinking = tuning.thinking {
+                body["reasoning"] = ["effort": thinking == .off ? "none" : thinking.rawValue]
+                // Thoughts count toward the length of an answer.
+                if [.medium, .high].contains(thinking) { body["max_tokens"] = 8000 }
+            }
+        } else if let thinking = tuning.thinking, [.medium, .high].contains(thinking) {
+            body["max_tokens"] = 8000
         }
         add(tuning.json)
         return body

@@ -4,6 +4,11 @@ import UIKit
 extension RouterSetup {
     /// The chosen model, counting the way its owner said.
     var fitted: RouterModel {
+        if isLocal {
+            let id = local.effectiveModel
+            return RouterModel(id: id, name: id, maker: "Local server",
+                               pixels: tuning.pixels ?? false, chains: nil, reasoning: nil, extra: nil)
+        }
         var hands = hands
         hands.pixels = tuning.pixels ?? hands.pixels
         return hands
@@ -33,7 +38,19 @@ enum RouterProbe {
     private static let target = (column: 2, row: 1), columns = 3, rows = 4
 
     static func run(_ setup: RouterSetup) async -> Outcome {
-        guard let key = RouterVault.read() else { return .failed("Connect OpenRouter first.") }
+        let url: URL
+        let key: String?
+        if setup.isLocal {
+            guard let localURL = setup.local.completionsURL else {
+                return .failed("URL du serveur local invalide. / Invalid local server URL.")
+            }
+            url = localURL
+            key = setup.local.effectiveKey
+        } else {
+            guard let saved = RouterVault.read() else { return .failed("Connect OpenRouter first.") }
+            url = RouterSetup.openRouterCompletionsURL
+            key = saved
+        }
         guard let image = keypad().cgImage, let photo = ScreenPatch.photo(image, tall: setup.tuning.side ?? 1024) else { return .missed }
         let hands = setup.fitted, size = (Double(photo.width), Double(photo.height))
         var body = setup.body([["role": "user", "content": [
@@ -41,23 +58,30 @@ enum RouterProbe {
             ["type": "image_url", "image_url": ["url": "data:image/jpeg;base64," + photo.data.base64EncodedString()]],
         ] as [[String: Any]]]], hands: hands, folds: false)
         body["stream"] = false
-        var request = URLRequest(url: URL(string: "https://openrouter.ai/api/v1/chat/completions")!, timeoutInterval: 30)
+        var request = URLRequest(url: url, timeoutInterval: setup.isLocal ? setup.requestTimeout : 30)
         request.httpMethod = "POST"
-        request.setValue("Bearer " + key, forHTTPHeaderField: "Authorization")
+        if let key, !key.isEmpty {
+            request.setValue("Bearer " + key, forHTTPHeaderField: "Authorization")
+        }
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         request.httpBody = try? JSONSerialization.data(withJSONObject: body)
-        let http = URLSession(configuration: .ephemeral)
+        let config = URLSessionConfiguration.ephemeral
+        config.timeoutIntervalForRequest = setup.isLocal ? setup.requestTimeout : 30
+        let http = URLSession(configuration: config)
         // So the time is the model's and not the first connection's.
-        _ = await RouterCatalog.credit()
+        if !setup.isLocal {
+            _ = await RouterCatalog.credit()
+        }
         let start = ContinuousClock.now
         guard let (data, response) = try? await http.data(for: request) else { return .failed("No answer in time.") }
         let spent = (ContinuousClock.now - start) / .seconds(1)
         let answer = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
         let status = (response as? HTTPURLResponse)?.statusCode ?? 0
         guard status == 200, answer?["error"] == nil else {
-            // OpenRouter names the setting that didn't fit.
-            if let words = (answer?["error"] as? [String: Any])?["message"] as? String, !words.isEmpty { return .failed("OpenRouter says: " + words.prefix(200)) }
-            return .failed(RouterCall.Refusal(status: status == 200 ? 500 : status).fault.message)
+            let source = setup.isLocal ? "Local server" : "OpenRouter"
+            // OpenRouter or the local server names the setting that didn't fit.
+            if let words = (answer?["error"] as? [String: Any])?["message"] as? String, !words.isEmpty { return .failed("\(source) says: " + words.prefix(200)) }
+            return .failed(RouterCall.Refusal(status: status == 200 ? 500 : status, local: setup.isLocal).fault.message)
         }
         let message = (answer?["choices"] as? [[String: Any]])?.first?["message"] as? [String: Any]
         guard let call = (message?["tool_calls"] as? [[String: Any]])?.first?["function"] as? [String: Any],

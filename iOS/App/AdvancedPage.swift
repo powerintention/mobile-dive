@@ -17,7 +17,7 @@ struct AdvancedPage: View {
             }
             FlightSection(title: "Timing") {
                 Switch(title: "Start before I finish", note: "Opens apps as you name them", icon: "bolt.fill", hue: .lilac, on: $setup.eager)
-                Switch(title: "Instant commands", note: "Such as “Open Maps”, in English", icon: "forward.fill", hue: .sky, on: $setup.instant)
+                Switch(title: "Instant commands", note: "Such as “Open Maps”, “Ouvre Plans”, “Abre Mapas” (EN/FR/ES)", icon: "forward.fill", hue: .sky, on: $setup.instant)
             }
             FlightSection(title: "Extra instructions") {
                 Words(text: $setup.tuning.words.words, prompt: "Always use metric units.", id: "ai.words")
@@ -56,7 +56,8 @@ private struct OwnModel: View {
     @FocusState private var writing: Bool
     private enum Note: Equatable { case none, looking, testing, unknown, said(LocalizedStringKey, good: Bool) }
     private var typed: String { name.trimmingCharacters(in: .whitespacesAndNewlines) }
-    private var fresh: Bool { !typed.isEmpty && typed != setup.hands.id }
+    private var currentId: String { setup.isLocal ? setup.local.effectiveModel : setup.hands.id }
+    private var fresh: Bool { !typed.isEmpty && typed != currentId }
 
     var body: some View {
         FlightSection(title: "Model", footer: "It has to see pictures and use tools.", inset: 18) {
@@ -79,7 +80,7 @@ private struct OwnModel: View {
             }
             .padding(.horizontal, 18).padding(.vertical, 8).frame(minHeight: 58)
         }
-        .onAppear { name = setup.hands.id }
+        .onAppear { name = currentId }
         .onDisappear { work?.cancel() }
         .onChange(of: name) { if state != .looking { state = .none } }
     }
@@ -92,13 +93,19 @@ private struct OwnModel: View {
         case .testing: Text("Asking for one tap…").foregroundStyle(FlightPalette.detail)
         case .unknown: Text("OpenRouter lists no such model that sees and uses tools.").foregroundStyle(FlightPalette.detail)
         case .said(let words, let good): Text(words).foregroundStyle(good ? FlightPalette.sea : FlightPalette.ink)
-        case .none: Text(fresh ? "Not in use yet" : "In use: \(setup.hands.name)").foregroundStyle(FlightPalette.detail)
+        case .none: Text(fresh ? "Not in use yet" : "In use: \(setup.activeModelName)").foregroundStyle(FlightPalette.detail)
         }
     }
     private func look() {
         writing = false
-        state = .looking
         let wanted = typed
+        if setup.isLocal {
+            setup.local.model = wanted
+            name = wanted
+            state = .none
+            return
+        }
+        state = .looking
         work = Task {
             do {
                 let list = try await RouterCatalog.models()

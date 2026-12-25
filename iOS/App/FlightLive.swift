@@ -89,7 +89,7 @@ import AVFAudio
     /// Who runs the phone. Changed between calls only.
     @Published private(set) var brain=Brain.chosen
     /// With local dictation, Mobile Dive can be set up and started without an OpenRouter key.
-    private var connected:Bool {brain.routed ? RouterVault.saved || EarsChoice.isLocal : account.signedIn}
+    private var connected:Bool {brain.routed ? RouterSetup.saved.localReady || RouterVault.saved || EarsChoice.isLocal : account.signedIn}
     func use(_ next:Brain){
         guard phase == .idle,!signingIn,next != brain else {return}
         Brain.chosen=next;brain=next;signedIn=connected;lastAnswer=nil;dismissError()

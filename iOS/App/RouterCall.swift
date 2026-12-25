@@ -13,7 +13,14 @@ import Foundation
     let setup: RouterSetup
     /// Tests switch it during a call.
     var hands: RouterModel
-    init(setup: RouterSetup) { self.setup = setup; hands = setup.fitted }
+    init(setup: RouterSetup) {
+        self.setup = setup
+        hands = setup.fitted
+        let config = URLSessionConfiguration.ephemeral
+        config.timeoutIntervalForRequest = setup.requestTimeout
+        config.httpMaximumConnectionsPerHost = 4
+        http = URLSession(configuration: config)
+    }
 
     var valid: (() -> Bool)?
     var clear: (() -> Bool)?
@@ -29,17 +36,13 @@ import Foundation
     var onTrouble: ((String) -> Void)?
 
     private var key = ""
+    private var earsKey = ""
     private var capture: PhoneCapture?
     private var ears: (any Ears)?
     private var active = false
     private var now: Double { LinkBox.clock }
     var alive: Bool { active && valid?() == true }
-    private let http: URLSession = {
-        let setup = URLSessionConfiguration.ephemeral
-        setup.timeoutIntervalForRequest = 20
-        setup.httpMaximumConnectionsPerHost = 4
-        return URLSession(configuration: setup)
-    }()
+    private let http: URLSession
 
     /// The app or screen in front, as FlightLive counts them.
     private var view: UInt64 = 0
@@ -69,15 +72,33 @@ import Foundation
     // MARK: Line
 
     func connect(account: GlideAccount, capture: PhoneCapture, earlier: String?) async throws {
-        let local = EarsChoice.isLocal
-        guard let key = RouterVault.read() ?? (local ? "" : nil) else { throw GlideError.account("Connect OpenRouter first.") }
-        self.key = key
+        let localEars = EarsChoice.isLocal
+        let savedRouterKey = RouterVault.read()
+        if setup.isLocal {
+            guard setup.local.isValid else {
+                throw GlideError.account("URL du serveur local invalide. Vérifiez Your AI. / Invalid local server URL. Check Your AI.")
+            }
+            self.key = setup.local.effectiveKey ?? ""
+        } else {
+            guard let key = savedRouterKey ?? (localEars ? "" : nil) else {
+                throw GlideError.account("Connect OpenRouter first.")
+            }
+            self.key = key
+        }
+        if !localEars {
+            guard let openRouterKey = savedRouterKey else {
+                throw GlideError.account("Connect OpenRouter first.")
+            }
+            self.earsKey = openRouterKey
+        } else {
+            self.earsKey = ""
+        }
         self.capture = capture
         history.removeAll { $0["role"] as? String == "system" }
         var greeted = false, failures = 0
         // Only listening needs a lasting line. If it drops, the work goes on.
         while true {
-            let ears: any Ears = local ? LocalEars() : RouterEars(key: key, model: setup.ears)
+            let ears: any Ears = localEars ? LocalEars() : RouterEars(key: earsKey, model: setup.ears)
             self.ears = ears
             do {
                 try await ears.open()
@@ -108,7 +129,7 @@ import Foundation
                 if let fault = error as? FlightFault {
                     if !greeted || failures > 4 { mayRejoin = ears.mayRetry; throw fault }
                 } else if !greeted, failures > 1 {
-                    throw local ? FlightFault.service("La dictée locale n’a pas pu démarrer. / Local dictation couldn’t start.", by: "Mobile Dive")
+                    throw localEars ? FlightFault.service("La dictée locale n’a pas pu démarrer. / Local dictation couldn’t start.", by: "Mobile Dive")
                         : FlightFault.service("Couldn’t reach OpenRouter.", by: "OpenRouter")
                 }
                 onTrouble?("ears \(failures)")
@@ -533,11 +554,17 @@ import Foundation
     /// With `watch`, a screen that moves on ends this with `Moved`, so a new
     /// picture can go out at once instead of an answer to an old one.
     private func ask(_ messages: [[String: Any]], watch: Bool) throws -> AsyncThrowingStream<Piece, Error> {
-        var request = URLRequest(url: URL(string: "https://openrouter.ai/api/v1/chat/completions")!, timeoutInterval: 20)
+        let endpoint = try setup.chatCompletionsURL()
+        let isLocal = setup.isLocal
+        var request = URLRequest(url: endpoint, timeoutInterval: setup.requestTimeout)
         request.httpMethod = "POST"
-        request.setValue("Bearer " + key, forHTTPHeaderField: "Authorization")
+        if !key.isEmpty {
+            request.setValue("Bearer " + key, forHTTPHeaderField: "Authorization")
+        }
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        request.setValue("Mobile Dive", forHTTPHeaderField: "X-Title")
+        if !isLocal {
+            request.setValue("Mobile Dive", forHTTPHeaderField: "X-Title")
+        }
         request.networkServiceType = .responsiveData
         request.httpBody = try JSONSerialization.data(withJSONObject: setup.body(messages, hands: hands, folds: capture?.pose?.folds == true))
         let looked = seen, started = now, sent = request
@@ -553,12 +580,12 @@ import Foundation
                         for try await byte in bytes { reply.append(byte); if reply.count > 600 { break } }
                         self?.timings.append("HTTP \(status) " + String(decoding: reply, as: UTF8.self))
                         #endif
-                        throw Refusal(status: status)
+                        throw Refusal(status: status, local: isLocal)
                     }
                     for try await line in bytes.lines {
                         guard line.hasPrefix("data: "), line != "data: [DONE]",
                               let event = (try? JSONSerialization.jsonObject(with: Data(line.dropFirst(6).utf8))) as? [String: Any] else { continue }
-                        if let error = event["error"] as? [String: Any] { throw Refusal(status: error["code"] as? Int ?? 500) }
+                        if let error = event["error"] as? [String: Any] { throw Refusal(status: error["code"] as? Int ?? 500, local: isLocal) }
                         if let cost = (event["usage"] as? [String: Any])?["cost"] as? Double { self?.spent += cost }
                         let delta = ((event["choices"] as? [[String: Any]])?.first?["delta"]) as? [String: Any]
                         var piece = Piece(text: delta?["content"] as? String)
@@ -581,8 +608,9 @@ import Foundation
             feed.onTermination = { _ in reader.cancel(); guardian.cancel() }
         }
     }
-    /// Now and then a request sits in a queue for eight seconds. A second one
-    /// is sent after a while, and whichever answers first counts.
+    /// Now and then a cloud request sits in a queue for eight seconds. A second
+    /// one is sent after a while, and whichever answers first counts.
+    /// Disabled on local servers to avoid running two concurrent generations on 8 GB RAM.
     private func first(_ request: URLRequest) async throws -> (URLSession.AsyncBytes, URLResponse) {
         let http = http
         #if DEBUG
@@ -590,6 +618,9 @@ import Foundation
         #else
         let meter: Meter? = nil
         #endif
+        if setup.isLocal {
+            return try await http.bytes(for: request, delegate: meter)
+        }
         return try await withThrowingTaskGroup(of: (URLSession.AsyncBytes, URLResponse).self) { group in
             group.addTask { try await http.bytes(for: request, delegate: meter) }
             group.addTask {
@@ -603,21 +634,40 @@ import Foundation
 
     struct Refusal: Error {
         let status: Int
+        var local: Bool = false
         var fault: FlightFault {
+            if local {
+                switch status {
+                case 400: return .service("The local model turned down its settings. Check Your AI, Advanced.", by: "Local server")
+                case 401, 403: return .account("The local server refused the optional API key. Check Your AI.", at: "Local server")
+                case 404: return .service("The local server didn’t find that model or /chat/completions endpoint.", by: "Local server")
+                default: return FlightFault.service("The local server couldn’t do that step.", by: "Local server").traced("HTTP \(status)")
+                }
+            }
             switch status {
-            case 400: .service("The model turned down its settings. Look under Your AI, Advanced.", by: "OpenRouter")
-            case 401: .account("OpenRouter didn’t accept the saved key. Connect it again.", at: "OpenRouter")
-            case 404: .service("No service on OpenRouter runs this model with these settings.", by: "OpenRouter")
-            case 402: .service("Your OpenRouter credit has run out.", by: "OpenRouter")
-            case 403: .service("This OpenRouter key isn’t allowed to use the model.", by: "OpenRouter")
-            default: FlightFault.service("OpenRouter couldn’t do that step.", by: "OpenRouter").traced("HTTP \(status)")
+            case 400: return .service("The model turned down its settings. Look under Your AI, Advanced.", by: "OpenRouter")
+            case 401: return .account("OpenRouter didn’t accept the saved key. Connect it again.", at: "OpenRouter")
+            case 404: return .service("No service on OpenRouter runs this model with these settings.", by: "OpenRouter")
+            case 402: return .service("Your OpenRouter credit has run out.", by: "OpenRouter")
+            case 403: return .service("This OpenRouter key isn’t allowed to use the model.", by: "OpenRouter")
+            default: return FlightFault.service("OpenRouter couldn’t do that step.", by: "OpenRouter").traced("HTTP \(status)")
             }
         }
     }
     /// Opens the connection before the first request needs it.
     private func warm() {
-        var request = URLRequest(url: URL(string: "https://openrouter.ai/api/v1/key")!, timeoutInterval: 8)
-        request.setValue("Bearer " + key, forHTTPHeaderField: "Authorization")
+        let url: URL?
+        if setup.isLocal {
+            url = setup.local.modelsURL
+        } else {
+            guard !key.isEmpty else { return }
+            url = URL(string: "https://openrouter.ai/api/v1/key")
+        }
+        guard let url else { return }
+        var request = URLRequest(url: url, timeoutInterval: 8)
+        if !key.isEmpty {
+            request.setValue("Bearer " + key, forHTTPHeaderField: "Authorization")
+        }
         let http = http
         Task.detached { _ = try? await http.data(for: request) }
     }

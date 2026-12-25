@@ -101,57 +101,213 @@ enum PhoneMove: Equatable {
         }
     }
 
+    /// Diacritic- and case-insensitive normalization for 0-token voice matching (EN / FR / ES).
+    private static func fold(_ text: String) -> String {
+        text.folding(options: [.diacriticInsensitive, .caseInsensitive], locale: .current)
+    }
+
+    /// Tokenizes a spoken phrase into normalized words (letters, numbers, &), turning
+    /// apostrophes and punctuation into word boundaries so "écran d’accueil" -> "ecran d accueil".
+    private static func commandTokens(_ text: String) -> (folded: [String], original: [String]) {
+        var folded = [String]()
+        var original = [String]()
+        var current = ""
+        for ch in text {
+            if ch.isLetter || ch.isNumber || ch == "&" {
+                current.append(ch)
+            } else if !current.isEmpty {
+                original.append(current)
+                folded.append(fold(current))
+                current = ""
+            }
+        }
+        if !current.isEmpty {
+            original.append(current)
+            folded.append(fold(current))
+        }
+        return (folded, original)
+    }
+
     /// A model once ended a call because it was done. The words it names have to
     /// be what its owner just said, and a goodbye is short.
     static func farewell(_ quoted: String, heard: String) -> Bool {
         func plain(_ text: String) -> String {
-            text.lowercased().unicodeScalars.filter { CharacterSet.alphanumerics.contains($0) || $0 == " " }.map(String.init).joined()
-                .split(separator: " ").joined(separator: " ")
+            commandTokens(text).folded.joined(separator: " ")
         }
         let quoted = plain(quoted), heard = plain(heard)
         return !quoted.isEmpty && heard.contains(quoted) && heard.count <= 60 && quoted.count * 2 >= heard.count
     }
 
-    /// Whole sentences that mean exactly one step, in English.
+    private static let leadingFillers: [[String]] = [
+        // EN
+        ["can", "you"], ["could", "you"], ["please"], ["okay"], ["ok"], ["hey"], ["now"],
+        // FR
+        ["est", "ce", "que", "tu", "peux"], ["s", "il", "te", "plait"], ["s", "il", "vous", "plait"],
+        ["peux", "tu"], ["tu", "peux"], ["stp"], ["svp"], ["dis"], ["maintenant"], ["alors"],
+        // ES
+        ["por", "favor"], ["puedes"], ["oye"], ["ahora"], ["bueno"], ["vale"],
+    ]
+
+    private static let trailingFillers: [[String]] = [
+        // EN
+        ["for", "me"], ["please"], ["now"], ["app"],
+        // FR
+        ["s", "il", "te", "plait"], ["s", "il", "vous", "plait"], ["stp"], ["svp"], ["maintenant"], ["merci"],
+        // ES
+        ["por", "favor"], ["para", "mi"], ["ahora"], ["gracias"],
+    ]
+
+    private static let openPrefixes: [[String]] = [
+        // EN
+        ["open", "up"], ["open", "the"], ["switch", "to"], ["open"], ["launch"],
+        // FR
+        ["ouvre", "l", "application"], ["ouvrir", "l", "application"],
+        ["ouvre", "l", "app"], ["ouvrir", "l", "app"],
+        ["ouvre", "le"], ["ouvre", "la"], ["ouvre", "l"], ["ouvre"],
+        ["ouvrir", "le"], ["ouvrir", "la"], ["ouvrir", "l"], ["ouvrir"],
+        ["lance", "l", "application"], ["lance", "l", "app"],
+        ["lance", "le"], ["lance", "la"], ["lance", "l"], ["lance"], ["lancer"],
+        ["va", "sur"], ["aller", "sur"], ["passe", "sur"],
+        // ES
+        ["abre", "la", "aplicacion"], ["abrir", "la", "aplicacion"],
+        ["abre", "la", "app"], ["abrir", "la", "app"],
+        ["abre", "la"], ["abre", "el"], ["abre"],
+        ["abrir", "la"], ["abrir", "el"], ["abrir"],
+        ["lanza"], ["lanzar"], ["ve", "a", "la"], ["ve", "al"], ["ve", "a"], ["cambia", "a"],
+    ]
+
+    private static let instantStopWords: Set<String> = [
+        // EN
+        "and", "then", "in", "on", "to", "my", "a", "with", "from",
+        // FR
+        "et", "puis", "ensuite", "dans", "sur", "pour", "avec", "mon", "ma", "mes", "un", "une", "de", "du",
+        // ES
+        "y", "luego", "despues", "en", "para", "con", "mi", "mis", "un", "una", "de", "del",
+    ]
+
+    /// Whole sentences that mean exactly one step, in English, French and Spanish (0 tokens).
     static func instant(_ words: String) -> Gesture? {
-        var plain = words.lowercased().filter { $0.isLetter || $0.isNumber || $0 == " " || $0 == "&" }
-            .split(separator: " ").joined(separator: " ")
-        for extra in ["please ", "okay ", "ok ", "hey ", "can you ", "could you ", "now "] where plain.hasPrefix(extra) { plain.removeFirst(extra.count) }
-        for extra in [" please", " now", " app", " for me"] where plain.hasSuffix(extra) { plain.removeLast(extra.count) }
+        var (folded, original) = commandTokens(words)
+        guard !folded.isEmpty else { return nil }
+
+        // Strip politeness prefixes/suffixes repeatedly (e.g. "ok s'il te plaît ...").
+        var trimmed = true
+        while trimmed {
+            trimmed = false
+            for prefix in leadingFillers where folded.count > prefix.count && Array(folded.prefix(prefix.count)) == prefix {
+                folded.removeFirst(prefix.count)
+                original.removeFirst(prefix.count)
+                trimmed = true
+                break
+            }
+        }
+        trimmed = true
+        while trimmed {
+            trimmed = false
+            for suffix in trailingFillers where folded.count > suffix.count && Array(folded.suffix(suffix.count)) == suffix {
+                folded.removeLast(suffix.count)
+                original.removeLast(suffix.count)
+                trimmed = true
+                break
+            }
+        }
+
+        let plain = folded.joined(separator: " ")
         switch plain {
-        case "go home", "go to the home screen", "go to home screen": return .home
-        case "go back", "back": return .drag(0.004, 0.5, 0.72, 0.5, 0.2)
-        case "scroll down": return .drag(0.5, 0.72, 0.5, 0.28, 0.16)
-        case "scroll up": return .drag(0.5, 0.28, 0.5, 0.72, 0.16)
+        // Home Screen (EN / FR / ES)
+        case "go home", "go to the home screen", "go to home screen", "home screen",
+             "accueil", "retour accueil", "retour a l accueil", "va a l accueil", "aller a l accueil",
+             "ecran d accueil", "ecran accueil", "retour ecran d accueil", "page d accueil",
+             "inicio", "ir al inicio", "volver al inicio", "ir a inicio", "volver a inicio",
+             "pantalla de inicio", "ir a la pantalla de inicio", "menu principal":
+            return .home
+        // Back (EN / FR / ES)
+        case "go back", "back",
+             "retour", "revenir", "revenir en arriere", "en arriere", "retour en arriere", "page precedente", "precedent",
+             "atras", "volver", "volver atras", "regresar", "ir atras", "pagina anterior", "anterior":
+            return .drag(0.004, 0.5, 0.72, 0.5, 0.2)
+        // Scroll down (EN / FR / ES)
+        case "scroll down",
+             "descends", "descendre", "defile vers le bas", "defiler vers le bas", "vers le bas", "glisse vers le bas", "fais defiler vers le bas",
+             "baja", "bajar", "desplaza hacia abajo", "desplazar hacia abajo", "hacia abajo", "desliza hacia abajo":
+            return .drag(0.5, 0.72, 0.5, 0.28, 0.16)
+        // Scroll up (EN / FR / ES)
+        case "scroll up",
+             "monte", "monter", "remonte", "remonter", "defile vers le haut", "defiler vers le haut", "vers le haut", "glisse vers le haut", "fais defiler vers le haut",
+             "sube", "subir", "desplaza hacia arriba", "desplazar hacia arriba", "hacia arriba", "desliza hacia arriba":
+            return .drag(0.5, 0.28, 0.5, 0.72, 0.16)
+        // Scroll left (EN / FR / ES)
+        case "scroll left", "swipe left",
+             "a gauche", "vers la gauche", "defile a gauche", "defile vers la gauche", "glisse a gauche", "glisse vers la gauche",
+             "izquierda", "a la izquierda", "hacia la izquierda", "desliza a la izquierda", "desplaza a la izquierda":
+            return .drag(0.28, 0.5, 0.72, 0.5, 0.16)
+        // Scroll right (EN / FR / ES)
+        case "scroll right", "swipe right",
+             "a droite", "vers la droite", "defile a droite", "defile vers la droite", "glisse a droite", "glisse vers la droite",
+             "derecha", "a la derecha", "hacia la derecha", "desliza a la derecha", "desplaza a la derecha":
+            return .drag(0.72, 0.5, 0.28, 0.5, 0.16)
+        // App switcher (EN / FR / ES)
+        case "app switcher", "open app switcher", "recent apps", "show recent apps",
+             "selecteur d apps", "selecteur d applications", "applications recentes", "apps recentes", "changer d app", "changer d application", "multitache",
+             "selector de apps", "selector de aplicaciones", "aplicaciones recientes", "apps recientes", "multitarea":
+            return .switcher
+        // Spotlight search (EN / FR / ES)
+        case "open search", "spotlight", "open spotlight",
+             "ouvre spotlight", "recherche spotlight",
+             "abrir spotlight":
+            return .spotlight
         default: break
         }
-        for verb in ["open the ", "open ", "launch ", "switch to "] where plain.hasPrefix(verb) {
-            let name = String(plain.dropFirst(verb.count))
+
+        for prefix in openPrefixes where folded.count > prefix.count && Array(folded.prefix(prefix.count)) == prefix {
+            let nameFolded = Array(folded.dropFirst(prefix.count))
+            let nameOriginal = Array(original.dropFirst(prefix.count))
             // More than a name is a longer request. The phone checks that it exists.
-            guard name.split(separator: " ").count <= 3, LaunchName.valid(name),
-                  !name.split(separator: " ").contains(where: { ["and", "then", "in", "on", "to", "my", "a", "with", "from"].contains($0) }) else { return nil }
+            guard nameFolded.count <= 3,
+                  !nameFolded.contains(where: { instantStopWords.contains($0) }) else { return nil }
+            let name = nameOriginal.joined(separator: " ")
+            guard LaunchName.valid(name) else { return nil }
             return .open(name)
         }
         return nil
     }
 
     /// The app a request begins with, once its name is complete: "Open Notes
-    /// and write…" or "In Maps, how long…". English only.
+    /// and write…", "Ouvre Notes et écris…", "Abre Notas y escribe…",
+    /// "In Maps, how long…", "Dans Plans, …", "En Mapas, …". Supports EN, FR and ES.
     static func opening(_ words: String) -> String? {
-        var rest = (words.lowercased() + " ")[...]
-        for extra in ["please ", "okay ", "okay, ", "ok ", "hey ", "can you ", "could you "] where rest.hasPrefix(extra) { rest = rest.dropFirst(extra.count) }
+        var rest = (fold(words) + " ")[...]
+        var stripped = true
+        while stripped {
+            stripped = false
+            for extra in ["please ", "okay ", "okay, ", "ok ", "ok, ", "hey ", "can you ", "could you ",
+                          "s'il te plait ", "s’il te plait ", "s'il vous plait ", "s’il vous plait ", "stp ", "svp ", "peux-tu ", "peux tu ", "tu peux ",
+                          "por favor ", "puedes ", "oye "] where rest.hasPrefix(extra) {
+                rest = rest.dropFirst(extra.count)
+                stripped = true
+                break
+            }
+        }
         let ends: [String]
-        if let verb = ["open up ", "open ", "launch ", "switch to ", "go to "].first(where: { rest.hasPrefix($0) }) {
+        if let verb = ["open up ", "open ", "launch ", "switch to ", "go to ",
+                       "ouvre l'application ", "ouvre l’application ", "ouvre l'app ", "ouvre l’app ", "ouvre ", "ouvrir ", "lance ", "lancer ", "va sur ", "passe sur ",
+                       "abre la aplicacion ", "abre la app ", "abre ", "abrir ", "lanza ", "ve a ", "cambia a "].first(where: { rest.hasPrefix($0) }) {
             rest = rest.dropFirst(verb.count)
-            ends = [" and ", ", ", " then "]
-        } else if rest.hasPrefix("in ") {
-            rest = rest.dropFirst(3)
+            ends = [" and ", ", ", " then ", " et ", " puis ", " ensuite ", " pour ", " y ", " luego ", " despues ", " para "]
+        } else if let prep = ["in ", "dans ", "en "].first(where: { rest.hasPrefix($0) }) {
+            rest = rest.dropFirst(prep.count)
             ends = [", "]
         } else { return nil }
-        if rest.hasPrefix("the ") { rest = rest.dropFirst(4) }
+        for article in ["the ", "le ", "la ", "l'", "l’", "el "] where rest.hasPrefix(article) {
+            rest = rest.dropFirst(article.count)
+            break
+        }
         guard let stop = ends.compactMap({ rest.range(of: $0)?.lowerBound }).min() else { return nil }
-        var name = String(rest[..<stop])
-        if name.hasSuffix(" app") { name.removeLast(4) }
+        var name = String(rest[..<stop]).trimmingCharacters(in: .whitespacesAndNewlines)
+        for suffix in [" app", " application", " aplicacion"] where name.hasSuffix(suffix) {
+            name.removeLast(suffix.count)
+            break
+        }
         return LaunchName.valid(name) && name.split(separator: " ").count <= 3 ? name : nil
     }
 

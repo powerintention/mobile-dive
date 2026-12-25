@@ -453,7 +453,10 @@ struct LiveView: View {
             } else if idle && !model.signedIn {
                 Text("Independent app. Sign-in may say Codex.")
             } else if idle && !micDenied {
-                Text(model.brain.routed ? "\(RouterSetup.saved.hands.maker) gets your screen and ElevenLabs your voice during a call."
+                Text(model.brain.routed
+                    ? (RouterSetup.saved.isLocal
+                        ? "Local server (\(RouterSetup.saved.activeModelName)) gets your screen and \(EarsChoice.isLocal ? "on-device dictation" : "ElevenLabs") your voice during a call."
+                        : "\(RouterSetup.saved.hands.maker) gets your screen and \(EarsChoice.isLocal ? "on-device dictation" : "ElevenLabs") your voice during a call.")
                     : "OpenAI sees your screen and hears you during a call.")
             }
         }.font(.footnote).foregroundStyle(FlightPalette.detail).lineSpacing(2).frame(maxWidth: 325)

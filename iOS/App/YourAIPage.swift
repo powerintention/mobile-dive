@@ -12,7 +12,7 @@ struct YourAIPage: View {
         FlightPage(title: "Your AI", id: "ai.done", close: close) {
             VStack(spacing: 10) {
                 Choice(title: "Skydive", note: "On your ChatGPT plan", chosen: brain == .skydive, id: "ai.skydive") { use(.skydive) }
-                Choice(title: "Your own mix", note: "On OpenRouter. Experimental", chosen: brain == .mix, id: "ai.mix") { use(.mix) }
+                Choice(title: "Your own mix", note: "OpenRouter or local OpenAI-compatible server", chosen: brain == .mix, id: "ai.mix") { use(.mix) }
             }
             if brain == .mix { MixSections(setup: $setup) } else {
                 Text("OpenAI hears you and sees your screen.").modifier(SmallPrint())
@@ -59,37 +59,73 @@ private struct MixSections: View {
     @State private var last = RouterTally.last
 
     var body: some View {
-        FlightSection(footer: footer) { Tradeoff(setup: $setup).padding(18) }
-        FlightSection {
-            NavigationLink { HandsPage(hands: $setup.hands) } label: {
-                FlightRow(title: "Sees and taps", note: "\(setup.hands.name)", icon: "hand.tap.fill", hue: .sky) { RowArrow() }
-            }
-            .buttonStyle(RowButton()).accessibilityIdentifier("ai.hands")
-            NavigationLink { EarsPage(ears: $setup.ears) } label: {
-                FlightRow(title: "Hears you", note: "\(setup.ears.name)", icon: "ear.fill", hue: .rose) { RowArrow() }
-            }
-            .buttonStyle(RowButton()).accessibilityIdentifier("ai.ears")
-            NavigationLink { AdvancedPage(setup: $setup) } label: {
-                FlightRow(title: "Advanced", note: setup.changes == 0 ? nil : "\(setup.changes) changed",
-                    icon: "slider.horizontal.3", hue: .lilac) { RowArrow() }
-            }
-            .buttonStyle(RowButton()).accessibilityIdentifier("ai.advanced")
-        }
-        FlightSection(footer: "ElevenLabs hears you. \(setup.hands.maker) sees your screen.") {
-            if let last {
-                FlightRow(title: "Last call", note: "\(words(last))", icon: "clock.fill", hue: .lilac)
-            }
-            Link(destination: URL(string: "https://openrouter.ai/activity")!) {
-                FlightRow(title: "OpenRouter credit", icon: "creditcard.fill", hue: .mint) {
-                    HStack(spacing: 6) {
-                        if let credit { Text(credit, format: .currency(code: "USD")).font(.subheadline.weight(.semibold)).monospacedDigit() }
-                        RowArrow(leaves: true)
-                    }
+        FlightSection(title: "Provider") {
+            Picker("Provider", selection: $setup.provider) {
+                ForEach(RouterProvider.allCases) { option in
+                    Text(option.name).tag(option)
                 }
             }
-            .buttonStyle(RowButton())
+            .pickerStyle(.segmented)
+            .padding(.horizontal, 18).padding(.vertical, 12)
+            .accessibilityIdentifier("ai.provider")
         }
-        .task { credit = await RouterCatalog.credit() }
+        if setup.isLocal {
+            LocalEndpointSection(setup: $setup)
+            FlightSection {
+                NavigationLink { EarsPage(ears: $setup.ears) } label: {
+                    FlightRow(title: "Hears you", note: "\(EarsChoice.isLocal ? EarsChoice.local.name : setup.ears.name)", icon: "ear.fill", hue: .rose) { RowArrow() }
+                }
+                .buttonStyle(RowButton()).accessibilityIdentifier("ai.ears")
+                NavigationLink { AdvancedPage(setup: $setup) } label: {
+                    FlightRow(title: "Advanced", note: setup.changes == 0 ? nil : "\(setup.changes) changed",
+                        icon: "slider.horizontal.3", hue: .lilac) { RowArrow() }
+                }
+                .buttonStyle(RowButton()).accessibilityIdentifier("ai.advanced")
+            }
+            if let last {
+                FlightSection(footer: localFooter) {
+                    FlightRow(title: "Last call", note: "\(words(last))", icon: "clock.fill", hue: .lilac)
+                }
+            } else {
+                Text(localFooter).modifier(SmallPrint())
+            }
+        } else {
+            FlightSection(footer: footer) { Tradeoff(setup: $setup).padding(18) }
+            FlightSection {
+                NavigationLink { HandsPage(hands: $setup.hands) } label: {
+                    FlightRow(title: "Sees and taps", note: "\(setup.hands.name)", icon: "hand.tap.fill", hue: .sky) { RowArrow() }
+                }
+                .buttonStyle(RowButton()).accessibilityIdentifier("ai.hands")
+                NavigationLink { EarsPage(ears: $setup.ears) } label: {
+                    FlightRow(title: "Hears you", note: "\(EarsChoice.isLocal ? EarsChoice.local.name : setup.ears.name)", icon: "ear.fill", hue: .rose) { RowArrow() }
+                }
+                .buttonStyle(RowButton()).accessibilityIdentifier("ai.ears")
+                NavigationLink { AdvancedPage(setup: $setup) } label: {
+                    FlightRow(title: "Advanced", note: setup.changes == 0 ? nil : "\(setup.changes) changed",
+                        icon: "slider.horizontal.3", hue: .lilac) { RowArrow() }
+                }
+                .buttonStyle(RowButton()).accessibilityIdentifier("ai.advanced")
+            }
+            FlightSection(footer: "\(EarsChoice.isLocal ? "On-device dictation hears you." : "ElevenLabs hears you.") \(setup.hands.maker) sees your screen.") {
+                if let last {
+                    FlightRow(title: "Last call", note: "\(words(last))", icon: "clock.fill", hue: .lilac)
+                }
+                Link(destination: URL(string: "https://openrouter.ai/activity")!) {
+                    FlightRow(title: "OpenRouter credit", icon: "creditcard.fill", hue: .mint) {
+                        HStack(spacing: 6) {
+                            if let credit { Text(credit, format: .currency(code: "USD")).font(.subheadline.weight(.semibold)).monospacedDigit() }
+                            RowArrow(leaves: true)
+                        }
+                    }
+                }
+                .buttonStyle(RowButton())
+            }
+            .task { credit = await RouterCatalog.credit() }
+        }
+    }
+    private var localFooter: LocalizedStringKey {
+        let voice = EarsChoice.isLocal ? "On-device dictation hears you." : "ElevenLabs hears you."
+        return "\(voice) Your local server (\(setup.local.effectiveModel)) sees your screen. No OpenRouter key needed."
     }
     private var footer: LocalizedStringKey? {
         if setup.hands.passed == nil { return "Not tested by us." }
@@ -254,5 +290,105 @@ private struct Pick: View {
             .padding(.horizontal, 18).padding(.vertical, 13).contentShape(Rectangle())
         }
         .buttonStyle(RowButton()).accessibilityAddTraits(chosen ? .isSelected : [])
+    }
+}
+
+/// Local / LAN OpenAI-compatible server settings (llama.cpp, MLX-VLM, Ollama, LM Studio).
+private struct LocalEndpointSection: View {
+    @Binding var setup: RouterSetup
+    @State private var probeState: ProbeNote = .idle
+    @State private var probeTask: Task<Void, Never>?
+    private enum ProbeNote: Equatable { case idle, testing, said(String, good: Bool) }
+
+    var body: some View {
+        FlightSection(title: "Local server", footer: urlFooter, inset: 18) {
+            VStack(alignment: .leading, spacing: 4) {
+                Text("Base URL").font(.caption).foregroundStyle(FlightPalette.detail)
+                TextField(LocalEndpoint.defaultURL, text: $setup.local.baseURL)
+                    .font(.callout.monospaced())
+                    .textInputAutocapitalization(.never).autocorrectionDisabled().keyboardType(.URL)
+                    .accessibilityIdentifier("ai.local.url")
+            }
+            .padding(.horizontal, 18).padding(.vertical, 10)
+            VStack(alignment: .leading, spacing: 4) {
+                HStack {
+                    Text("Model name").font(.caption).foregroundStyle(FlightPalette.detail)
+                    Spacer()
+                    Menu("Presets") {
+                        ForEach(LocalEndpoint.suggestedModels, id: \.self) { preset in
+                            Button(preset) { setup.local.model = preset }
+                        }
+                    }
+                    .font(.caption.weight(.semibold)).foregroundStyle(FlightPalette.action)
+                }
+                TextField("LFM3-VL-2B, Qwen3.5-4B, gemma-4-E2B…", text: $setup.local.model)
+                    .font(.callout.monospaced())
+                    .textInputAutocapitalization(.never).autocorrectionDisabled()
+                    .accessibilityIdentifier("ai.local.model")
+            }
+            .padding(.horizontal, 18).padding(.vertical, 10)
+            VStack(alignment: .leading, spacing: 4) {
+                Text("API key (optional)").font(.caption).foregroundStyle(FlightPalette.detail)
+                SecureField("Leave empty if no auth", text: $setup.local.apiKey)
+                    .font(.callout.monospaced())
+                    .textInputAutocapitalization(.never).autocorrectionDisabled()
+                    .accessibilityIdentifier("ai.local.key")
+            }
+            .padding(.horizontal, 18).padding(.vertical, 10)
+            HStack(spacing: 10) {
+                probeLabel.font(.subheadline).fixedSize(horizontal: false, vertical: true).frame(maxWidth: .infinity, alignment: .leading)
+                if probeState == .testing {
+                    ProgressView()
+                } else {
+                    Button("Test") { runProbe() }
+                        .font(.body.weight(.semibold)).foregroundStyle(FlightPalette.action)
+                        .disabled(!setup.local.isValid)
+                        .accessibilityIdentifier("ai.local.test")
+                }
+            }
+            .padding(.horizontal, 18).padding(.vertical, 10).frame(minHeight: 52)
+        }
+        .onDisappear { probeTask?.cancel() }
+        .onChange(of: setup.local) { _, _ in if probeState != .testing { probeState = .idle } }
+    }
+
+    private var urlFooter: LocalizedStringKey {
+        if let resolved = setup.local.completionsURL {
+            return "Endpoint: \(resolved.absoluteString) · 90 s timeout · single request (no 2.2 s retry)."
+        }
+        return "Enter a valid http:// or https:// address (e.g. http://127.0.0.1:8080/v1)."
+    }
+
+    private var probeLabel: Text {
+        switch probeState {
+        case .idle:
+            return Text(setup.local.isValid ? "Ready · no OpenRouter key needed" : "Invalid URL")
+                .foregroundStyle(setup.local.isValid ? FlightPalette.sea : FlightPalette.detail)
+        case .testing:
+            return Text("Testing local server…").foregroundStyle(FlightPalette.detail)
+        case .said(let msg, let good):
+            return Text(msg).foregroundStyle(good ? FlightPalette.sea : FlightPalette.ink)
+        }
+    }
+
+    private func runProbe() {
+        probeState = .testing
+        let snapshot = setup
+        probeTask?.cancel()
+        probeTask = Task {
+            let outcome = await RouterProbe.run(snapshot)
+            guard !Task.isCancelled else { return }
+            switch outcome {
+            case .hit(let seconds):
+                probeState = .said("Hit target in \(ModelPrice.seconds(seconds)).", good: true)
+            case .turned(let pixels):
+                setup.tuning.pixels = pixels
+                probeState = .said("Hit target in \(pixels ? "pixels" : "thousandths") (updated).", good: true)
+            case .missed:
+                probeState = .said("Answered, but missed target. Check vision & tools.", good: false)
+            case .failed(let why):
+                probeState = .said(why, good: false)
+            }
+        }
     }
 }
