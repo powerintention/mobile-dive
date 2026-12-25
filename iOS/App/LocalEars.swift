@@ -80,7 +80,7 @@ final class LocalEars: Ears, @unchecked Sendable {
         }
         if chosen == nil {
             do {
-                let dictation = DictationEngine(locale: locale)
+                let dictation = try DictationEngine(locale: locale)
                 try dictation.start { [weak self] text, final in self?.heard(text, final: final) }
                 chosen = dictation
                 EarsState.set(dictation.onDevice

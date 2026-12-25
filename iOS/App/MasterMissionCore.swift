@@ -233,6 +233,9 @@ final class MasterFeedbackStore: @unchecked Sendable {
     private var storageHealthy = true
     /// Real mission attempts registered locally, oldest first (rebuilt from automatic events on load).
     private var attempts: [PendingMissionAttempt] = []
+    /// Every (missionId, attemptId) ever registered, executed or recorded (rebuilt from disk on load).
+    /// Used to refuse replaying an imported trial under an attemptId that was already used.
+    private var usedAttemptKeys: Set<String> = []
 
     init(fileURL: URL? = nil) {
         let resolved: URL
@@ -264,7 +267,7 @@ final class MasterFeedbackStore: @unchecked Sendable {
         piloesPath: [String],
         intention: String,
         textDetected: Bool,
-        executionSucceeded: Bool,
+        executionSucceeded: Bool?,
         masterIntentionScore: Double,
         gestureConfidence: Double,
         now: Date = Date()
@@ -306,7 +309,7 @@ final class MasterFeedbackStore: @unchecked Sendable {
         piloesPath: [String],
         intention: String,
         textDetected: Bool,
-        executionSucceeded: Bool,
+        executionSucceeded: Bool?,
         masterIntentionScore: Double,
         gestureConfidence: Double,
         now: Date = Date()
@@ -557,6 +560,9 @@ final class MasterFeedbackStore: @unchecked Sendable {
     func recordReport(_ report: MasterMissionReport) {
         lock.lock()
         reports.append(report)
+        let m = report.missionId.trimmingCharacters(in: .whitespacesAndNewlines)
+        let a = report.attemptId.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !m.isEmpty, !a.isEmpty { usedAttemptKeys.insert(Self.voteKey(missionId: m, attemptId: a)) }
         lock.unlock()
     }
 
@@ -615,6 +621,7 @@ final class MasterFeedbackStore: @unchecked Sendable {
         demotedMissionIds.removeAll()
         demotedIntentions.removeAll()
         attempts.removeAll()
+        usedAttemptKeys.removeAll()
         reportLines.removeAll()
         reportLinesLoaded = true
         try? FileManager.default.removeItem(at: reportLinesURL)
@@ -639,7 +646,9 @@ final class MasterFeedbackStore: @unchecked Sendable {
         decision: String,
         masterIntentionScore: Double,
         gestureConfidence: Double,
-        findTarget: String? = nil
+        findTarget: String? = nil,
+        launchState: String? = nil,
+        executionSucceeded: Bool? = nil
     ) -> String {
         let mission: MasterMissionReportLine.FindMission? = findTarget.map {
             MasterMissionReportLine.FindMission(schema: "piloes.find.v1", id: report.missionId, path: report.piloesPath, target: $0)
@@ -660,7 +669,9 @@ final class MasterFeedbackStore: @unchecked Sendable {
             masterIntentionScore: masterIntentionScore,
             gestureConfidence: gestureConfidence,
             timestamp: report.timestamp,
-            mission: mission
+            mission: mission,
+            launchState: launchState,
+            executionSucceeded: executionSucceeded
         )
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.sortedKeys]
@@ -669,6 +680,11 @@ final class MasterFeedbackStore: @unchecked Sendable {
         defer { lock.unlock() }
         loadReportLinesLocked()
         reports.append(report)
+        let reportMission = report.missionId.trimmingCharacters(in: .whitespacesAndNewlines)
+        let reportAttempt = report.attemptId.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !reportMission.isEmpty, !reportAttempt.isEmpty {
+            usedAttemptKeys.insert(Self.voteKey(missionId: reportMission, attemptId: reportAttempt))
+        }
         guard !text.isEmpty else { return text }
         reportLines.append(text)
         let fm = FileManager.default
@@ -698,8 +714,13 @@ final class MasterFeedbackStore: @unchecked Sendable {
         for line in content.split(whereSeparator: \.isNewline) {
             let text = String(line)
             guard let lineData = text.data(using: .utf8),
-                  (try? decoder.decode(MasterMissionReportLine.self, from: lineData)) != nil else { continue }
+                  let decoded = try? decoder.decode(MasterMissionReportLine.self, from: lineData) else { continue }
             reportLines.append(text)
+            let lineMission = decoded.missionId.trimmingCharacters(in: .whitespacesAndNewlines)
+            let lineAttempt = decoded.attemptId.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !lineMission.isEmpty, !lineAttempt.isEmpty {
+                usedAttemptKeys.insert(Self.voteKey(missionId: lineMission, attemptId: lineAttempt))
+            }
         }
     }
 
@@ -774,7 +795,19 @@ final class MasterFeedbackStore: @unchecked Sendable {
         )
         attempts.removeAll { $0.missionId == cleanMission && $0.attemptId == cleanAttempt }
         attempts.append(attempt)
+        usedAttemptKeys.insert(Self.voteKey(missionId: cleanMission, attemptId: cleanAttempt))
         return attempt
+    }
+
+    /// True when this exact (missionId, attemptId) was already registered, executed or recorded.
+    func hasUsedAttempt(missionId: String, attemptId: String) -> Bool {
+        let cleanMission = missionId.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanAttempt = attemptId.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleanMission.isEmpty, !cleanAttempt.isEmpty else { return false }
+        lock.lock()
+        defer { lock.unlock() }
+        loadReportLinesLocked()
+        return usedAttemptKeys.contains(Self.voteKey(missionId: cleanMission, attemptId: cleanAttempt))
     }
 
     /// Caller must hold lock.
@@ -797,6 +830,11 @@ final class MasterFeedbackStore: @unchecked Sendable {
             guard let lineData = String(line).data(using: .utf8),
                   let ev = try? decoder.decode(MasterFeedbackEvent.self, from: lineData) else { continue }
             events.append(ev)
+            let loadedMission = ev.missionId.trimmingCharacters(in: .whitespacesAndNewlines)
+            let loadedAttempt = ev.attemptId.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !loadedMission.isEmpty, !loadedAttempt.isEmpty {
+                usedAttemptKeys.insert(Self.voteKey(missionId: loadedMission, attemptId: loadedAttempt))
+            }
             if ev.userConfirmedIntention == nil {
                 let recordedAt = ISO8601DateFormatter().date(from: ev.timestamp) ?? Date(timeIntervalSince1970: 0)
                 registerAttemptLocked(
@@ -856,6 +894,9 @@ struct ImportedMasterMission: Sendable, Equatable {
     let sourceSchema: String?
     /// True when the file carried no Master Intention score, so the MVP floor 0.60 was assumed.
     let assumedMasterScore: Bool
+    /// True when the imported JSON carried an explicit attemptId (e.g. an M5-<attemptId>.json trial
+    /// exported by PILOES-Missions-37). False when a provisional "import-…" id was minted at import.
+    var attemptIdSupplied: Bool = false
 }
 
 enum MasterMissionImportError: Error, Sendable, Equatable {
@@ -969,7 +1010,8 @@ enum MasterMissionImporter {
                 payload: mission.payload,
                 decision: decision,
                 sourceSchema: mission.schema,
-                assumedMasterScore: mission.assumedScore
+                assumedMasterScore: mission.assumedScore,
+                attemptIdSupplied: mission.attemptSupplied
             ))
         }
         if !rejections.isEmpty { return .failure(.rejected(rejections)) }
@@ -1099,7 +1141,7 @@ enum MasterMissionImporter {
     private static func decode(
         _ object: [String: Any],
         masterThreshold: Double
-    ) -> (payload: MasterMissionPayload, schema: String?, assumedScore: Bool) {
+    ) -> (payload: MasterMissionPayload, schema: String?, assumedScore: Bool, attemptSupplied: Bool) {
         let schema = string(value(object, ["schema"]))
         let missionId = string(value(object, ["missionid", "id"]))?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         let attemptId = string(value(object, ["attemptid", "attempt"]))?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
@@ -1156,7 +1198,7 @@ enum MasterMissionImporter {
             masterIntentionScore: masterScore,
             gestureConfidence: gestureScore
         )
-        return (payload, schema, masterRaw == nil)
+        return (payload, schema, masterRaw == nil, !attemptId.isEmpty)
     }
 }
 
@@ -1165,8 +1207,12 @@ enum MasterMissionImporter {
 struct MasterMissionExecution: Sendable, Equatable {
     /// The intention was handed to an execution pipeline.
     var dispatched: Bool
-    /// Verified technical success (false when merely dispatched or queued).
+    /// Verified technical success. Only meaningful together with `verified`:
+    /// false alone means "not verified yet", never a verified failure.
     var executionSucceeded: Bool
+    /// True only when a real post-action verification produced `executionSucceeded`.
+    /// When false, the stored automatic outcome keeps executionSucceeded = nil.
+    var verified: Bool
     var textDetected: Bool
     var engine: String
     var gesturesCount: Int
@@ -1177,6 +1223,7 @@ struct MasterMissionExecution: Sendable, Equatable {
     init(
         dispatched: Bool,
         executionSucceeded: Bool,
+        verified: Bool? = nil,
         textDetected: Bool = false,
         engine: String,
         gesturesCount: Int = 0,
@@ -1186,6 +1233,8 @@ struct MasterMissionExecution: Sendable, Equatable {
     ) {
         self.dispatched = dispatched
         self.executionSucceeded = executionSucceeded
+        // A reported success is a verification; a false value is unverified unless the caller says otherwise.
+        self.verified = verified ?? executionSucceeded
         self.textDetected = textDetected
         self.engine = engine
         self.gesturesCount = gesturesCount
@@ -1200,6 +1249,8 @@ enum MasterMissionLaunchStatus: String, Sendable, Equatable {
     case queued
     case awaitingHuman
     case rejected
+    /// The imported (missionId, attemptId) was already registered, executed or recorded.
+    case duplicateAttemptId
 }
 
 struct MasterMissionLaunchResult: Sendable, Equatable {
@@ -1215,7 +1266,11 @@ struct MasterMissionLaunchResult: Sendable, Equatable {
     let message: String
 
     /// True when a real attempt was registered and can receive an attributed Oui / Non vote.
-    var voteReady: Bool { status != .rejected }
+    var voteReady: Bool { status != .rejected && status != .duplicateAttemptId }
+    /// Launch status only ("dispatched", "queued", "awaiting-human", "rejected", "duplicateAttemptId").
+    var launchState: String { status.rawValue }
+    /// Verified technical result: nil until a real post-action verification happened.
+    var executionSucceeded: Bool? = nil
 }
 
 /// Export line that keeps the M5 MasterMissionReport fields and adds the attribution
@@ -1244,6 +1299,10 @@ struct MasterMissionReportLine: Codable, Sendable, Equatable {
     let gestureConfidence: Double
     let timestamp: String
     let mission: FindMission?
+    /// Launch status only: "dispatched", "queued", "awaiting-human" or "rejected". Never a success claim.
+    var launchState: String? = nil
+    /// Verified technical result of this launch: nil until a real post-action verification happened.
+    var executionSucceeded: Bool? = nil
 }
 
 /// Pure-Foundation coordinator: validate, mint a unique attemptId, register, execute, record, report.
@@ -1258,7 +1317,14 @@ struct MasterMissionRunner: Sendable {
         "attempt-" + UUID().uuidString.lowercased()
     }
 
-    /// Runs one mission. The execute closure receives the intention and the fresh attemptId.
+    /// True for provisional ids minted at import ("import-…") or missing ids: never preserved.
+    static func isProvisionalAttemptId(_ raw: String) -> Bool {
+        let clean = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        return clean.isEmpty || clean.lowercased().hasPrefix("import-")
+    }
+
+    /// Runs one mission. The execute closure receives the intention and the attemptId.
+    /// An explicit attemptId imported from PILOES-Missions-37 is preserved exactly; otherwise a fresh one is minted.
     /// When queuedWhenNotDispatched is true and no live pipeline accepted the intention,
     /// the attempt stays registered and its outcome is recorded as queued.
     func run(
@@ -1271,7 +1337,9 @@ struct MasterMissionRunner: Sendable {
         now: Date = Date(),
         execute: (_ intention: String, _ attemptId: String) -> MasterMissionExecution
     ) -> MasterMissionLaunchResult {
-        let attemptId = Self.newAttemptId()
+        let importedAttempt = payload.attemptId.trimmingCharacters(in: .whitespacesAndNewlines)
+        let preservesImportedAttempt = !Self.isProvisionalAttemptId(importedAttempt)
+        let attemptId = preservesImportedAttempt ? importedAttempt : Self.newAttemptId()
         let mission = MasterMissionPayload(
             missionId: payload.missionId.trimmingCharacters(in: .whitespacesAndNewlines),
             attemptId: attemptId,
@@ -1305,6 +1373,20 @@ struct MasterMissionRunner: Sendable {
                 report: nil,
                 reportJSONL: "",
                 message: MasterMissionImportError.rejected([error]).message
+            )
+        }
+
+        if preservesImportedAttempt, store.hasUsedAttempt(missionId: mission.missionId, attemptId: attemptId) {
+            return MasterMissionLaunchResult(
+                status: .duplicateAttemptId,
+                missionId: mission.missionId,
+                attemptId: attemptId,
+                piloesPath: mission.piloesPath,
+                intention: mission.intention,
+                decision: decision,
+                report: nil,
+                reportJSONL: "",
+                message: "Essai déjà utilisé : la tentative \(attemptId) de la mission \(mission.missionId) a déjà été lancée ou enregistrée. Rien n’a été relancé. Préparez un nouvel essai M5 dans PILOES-Missions-37."
             )
         }
 
@@ -1347,13 +1429,15 @@ struct MasterMissionRunner: Sendable {
             execution = MasterMissionExecution(dispatched: false, executionSucceeded: false, engine: "none", outcome: "rejected")
         }
 
+        // dispatched / queued / awaiting-human are launch states, not verified results.
+        let verifiedResult: Bool? = execution.verified ? execution.executionSucceeded : nil
         store.recordAutomaticOutcome(
             missionId: mission.missionId,
             attemptId: attemptId,
             piloesPath: mission.piloesPath,
             intention: mission.intention,
             textDetected: execution.textDetected,
-            executionSucceeded: execution.executionSucceeded,
+            executionSucceeded: verifiedResult,
             masterIntentionScore: mission.masterIntentionScore,
             gestureConfidence: mission.gestureConfidence,
             now: now
@@ -1382,7 +1466,9 @@ struct MasterMissionRunner: Sendable {
             decision: decisionLabel,
             masterIntentionScore: mission.masterIntentionScore,
             gestureConfidence: mission.gestureConfidence,
-            findTarget: Self.findTarget(intention: mission.intention, schema: sourceSchema)
+            findTarget: Self.findTarget(intention: mission.intention, schema: sourceSchema),
+            launchState: status.rawValue,
+            executionSucceeded: verifiedResult
         )
 
         let path = mission.piloesPath.joined(separator: " \u{2192} ")
@@ -1397,6 +1483,8 @@ struct MasterMissionRunner: Sendable {
             message = "Mission en attente de votre arbitrage (score sous le seuil ou suggestion rétrogradée) : \(head). Aucune action lancée ; votez Oui / Non."
         case .rejected:
             message = "Mission refusée."
+        case .duplicateAttemptId:
+            message = "Essai déjà utilisé : rien n’a été relancé."
         }
         return MasterMissionLaunchResult(
             status: status,
@@ -1407,7 +1495,8 @@ struct MasterMissionRunner: Sendable {
             decision: decision,
             report: report,
             reportJSONL: line,
-            message: message
+            message: message,
+            executionSucceeded: verifiedResult
         )
     }
 

@@ -806,5 +806,142 @@ check(queuedLaunch.status == .queued && queuedLaunch.voteReady, "Mission without
 check(runStore.latestPendingAttempt()?.attemptId == queuedLaunch.attemptId, "Queued mission binds Oui / Non immediately")
 check(queuedLaunch.report?.outcome == "queued-awaiting-session", "Queued mission report says queued")
 
+// Each store gets its own directory: mission reports live next to master_feedback.jsonl.
+func isolatedDir(_ name: String) -> URL {
+    let dir = tmp.appendingPathComponent(name, isDirectory: true)
+    try! FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+    return dir
+}
+
+// MARK: M5 fix — imported attemptId preservation, reuse protection, launch state vs verified result
+let trialMissionId = "3f2a9c1e-7b4d-4e8a-9c6f-1a2b3c4d5e6f"
+let trialAttemptId = "9b1d2c3e-4f50-4a61-8b72-c3d4e5f60718"
+let trial37 = """
+{"missionId":"\(trialMissionId)","attemptId":"\(trialAttemptId)","piloesPath":["PILOES","SEMES FAMILY HOME","Budget","Sorties"],"intention":"Trouver budget","allowedCapabilities":["readScreen","scroll"],"masterIntentionScore":0.8,"gestureConfidence":0.8}
+"""
+let trialImported = importOK(trial37)
+check(trialImported.count == 1, "PILOES-Missions-37 M5 trial imports")
+check(trialImported.first?.payload.attemptId == trialAttemptId, "Imported M5 trial keeps its explicit attemptId at import")
+check(trialImported.first?.attemptIdSupplied == true, "Imported M5 trial is flagged as carrying an explicit attemptId")
+check(findImported.first?.attemptIdSupplied == false, "piloes.find.v1 without attemptId is flagged as provisional")
+check(nativeImported.first?.attemptIdSupplied == true, "Native M5 mission with attemptId is flagged as explicit")
+
+let fixFile = isolatedDir("fix").appendingPathComponent("master_feedback_fix.jsonl")
+let fixStore = MasterFeedbackStore(fileURL: fixFile)
+let fixRunner = MasterMissionRunner(store: fixStore)
+nonisolated(unsafe) var fixExecuted: [String] = []
+nonisolated(unsafe) var dupExecuted: [String] = []
+guard let trialMission = trialImported.first else { fatalError("trial missing") }
+// Same as the iPad Settings launch without a live session: dispatched=false, queued.
+let trialLaunch = fixRunner.run(trialMission.payload, queuedWhenNotDispatched: true, sourceSchema: trialMission.sourceSchema) { _, attemptId in
+    fixExecuted.append(attemptId)
+    return MasterMissionExecution(dispatched: false, executionSucceeded: false, engine: "none", outcome: "not-dispatched")
+}
+check(trialLaunch.status == .queued, "Imported M5 trial without live session is queued")
+check(trialLaunch.launchState == "queued", "launchState reports queued")
+check(trialLaunch.attemptId == trialAttemptId, "Runner preserves the imported attemptId exactly")
+check(trialLaunch.executionSucceeded == nil, "Queued launch has no verified executionSucceeded")
+check(trialLaunch.report?.attemptId == trialAttemptId, "Mission report keeps the imported attemptId")
+check(trialLaunch.reportJSONL.contains("\"launchState\":\"queued\""), "Report line carries launchState queued")
+check(!trialLaunch.reportJSONL.contains("executionSucceeded"), "Report line omits executionSucceeded until verification")
+check(fixStore.latestPendingAttempt()?.attemptId == trialAttemptId, "Oui / Non pending vote bound to the imported attemptId")
+
+let dupLaunch = fixRunner.run(trialMission.payload, queuedWhenNotDispatched: true, sourceSchema: trialMission.sourceSchema) { _, attemptId in
+    dupExecuted.append(attemptId)
+    return MasterMissionExecution(dispatched: true, executionSucceeded: true, engine: "mock", outcome: "success")
+}
+check(dupLaunch.status == .duplicateAttemptId, "Re-launching the same imported (missionId, attemptId) is refused")
+check(!dupLaunch.voteReady, "Duplicate attempt is not vote-ready")
+check(dupExecuted.isEmpty, "Duplicate attempt never executes")
+check(dupLaunch.report == nil && dupLaunch.reportJSONL.isEmpty, "Duplicate attempt records no report")
+check(dupLaunch.message.contains("déjà utilisé"), "Duplicate attempt explains the refusal")
+
+if case .recorded(let voted) = fixStore.recordHumanVoteForLatestAttempt(confirmed: true) {
+    check(voted.missionId == trialMissionId && voted.attemptId == trialAttemptId, "Oui vote attributed to the imported (missionId, attemptId)")
+} else {
+    check(false, "Oui vote must be attributed to the imported attempt")
+}
+let dupAfterVote = fixRunner.run(trialMission.payload, sourceSchema: trialMission.sourceSchema) { _, attemptId in
+    dupExecuted.append(attemptId)
+    return MasterMissionExecution(dispatched: true, executionSucceeded: true, engine: "mock", outcome: "success")
+}
+check(dupAfterVote.status == .duplicateAttemptId && dupExecuted.isEmpty, "Voted imported attemptId still refused on reuse")
+let fixReloaded = MasterFeedbackStore(fileURL: fixFile)
+check(fixReloaded.hasUsedAttempt(missionId: trialMissionId, attemptId: trialAttemptId), "Used attemptId survives reload from disk")
+let dupReloaded = MasterMissionRunner(store: fixReloaded).run(trialMission.payload) { _, attemptId in
+    dupExecuted.append(attemptId)
+    return MasterMissionExecution(dispatched: true, executionSucceeded: true, engine: "mock", outcome: "success")
+}
+check(dupReloaded.status == .duplicateAttemptId && dupExecuted.isEmpty, "Reuse refused after reload from disk")
+
+let fixExport = fixStore.exportReportJSONL()
+let fixLines = fixExport.split(whereSeparator: \.isNewline).map(String.init)
+check(fixLines.count == 3, "Imported trial export has automatic outcome + Oui vote + report (got \(fixLines.count))")
+check(fixLines.allSatisfy { $0.contains(trialAttemptId) }, "Every exported line carries the imported attemptId")
+check(!fixExport.contains("\"executionSucceeded\":false"), "Queued launch never exports executionSucceeded false")
+check(!fixExport.contains("\"executionSucceeded\":true"), "Queued launch never exports executionSucceeded true")
+try? fixExport.write(toFile: "/workspace/m5-xcode-fix/reconcile-export.jsonl", atomically: true, encoding: .utf8)
+try? trial37.write(toFile: "/workspace/m5-xcode-fix/reconcile-trial.json", atomically: true, encoding: .utf8)
+
+// Dispatched (live session) without verification: launchState dispatched, executionSucceeded nil.
+let dispFile = isolatedDir("disp").appendingPathComponent("master_feedback_disp.jsonl")
+let dispStore = MasterFeedbackStore(fileURL: dispFile)
+let dispTrial = trial37.replacingOccurrences(of: trialAttemptId, with: "1a2b3c4d-5e6f-4a70-8b81-92a3b4c5d6e7")
+let dispMission = importOK(dispTrial)[0]
+let dispLaunch = MasterMissionRunner(store: dispStore).run(dispMission.payload, sourceSchema: dispMission.sourceSchema) { _, _ in
+    MasterMissionExecution(dispatched: true, executionSucceeded: false, engine: "router-pipeline", outcome: "dispatched")
+}
+check(dispLaunch.status == .dispatched && dispLaunch.launchState == "dispatched", "Live launch reports launchState dispatched")
+check(dispLaunch.attemptId == "1a2b3c4d-5e6f-4a70-8b81-92a3b4c5d6e7", "Dispatched launch preserves its imported attemptId")
+check(dispLaunch.executionSucceeded == nil, "Dispatched launch is not a verified success")
+let dispExport = dispStore.exportReportJSONL()
+check(dispExport.contains("\"outcome\":\"dispatched\"") && dispExport.contains("\"launchState\":\"dispatched\""), "Dispatched export says dispatched")
+check(!dispExport.contains("\"executionSucceeded\""), "Dispatched export leaves executionSucceeded unset")
+try? dispExport.write(toFile: "/workspace/m5-xcode-fix/reconcile-dispatched.jsonl", atomically: true, encoding: .utf8)
+try? dispTrial.write(toFile: "/workspace/m5-xcode-fix/reconcile-dispatched-trial.json", atomically: true, encoding: .utf8)
+
+// Verified success stays a verified success, distinct from the human vote.
+let verFile = isolatedDir("ver").appendingPathComponent("master_feedback_ver.jsonl")
+let verStore = MasterFeedbackStore(fileURL: verFile)
+let verTrial = trial37.replacingOccurrences(of: trialAttemptId, with: "2b3c4d5e-6f70-4a81-9b92-a3b4c5d6e7f8")
+let verMission = importOK(verTrial)[0]
+let verLaunch = MasterMissionRunner(store: verStore).run(verMission.payload) { _, _ in
+    MasterMissionExecution(dispatched: true, executionSucceeded: true, textDetected: true, engine: "mock-linux", gesturesCount: 1, outcome: "success", actTime: 0.9)
+}
+check(verLaunch.executionSucceeded == true, "Verified success keeps executionSucceeded true")
+check(verStore.exportReportJSONL().contains("\"executionSucceeded\":true"), "Verified success exported as executionSucceeded true")
+_ = verStore.recordHumanVoteForLatestAttempt(confirmed: false)
+let verExport = verStore.exportReportJSONL()
+check(verExport.contains("\"userConfirmedIntention\":false"), "Human Non vote exported separately from verified success")
+try? verExport.write(toFile: "/workspace/m5-xcode-fix/reconcile-verified.jsonl", atomically: true, encoding: .utf8)
+try? verTrial.write(toFile: "/workspace/m5-xcode-fix/reconcile-verified-trial.json", atomically: true, encoding: .utf8)
+
+// Verified failure is kept distinct from unverified.
+let failLaunch = MasterMissionRunner(store: MasterFeedbackStore(fileURL: isolatedDir("fail").appendingPathComponent("master_feedback_fail.jsonl"))).run(importOK(trial37.replacingOccurrences(of: trialAttemptId, with: "3c4d5e6f-7081-4a92-8ba3-b4c5d6e7f809"))[0].payload) { _, _ in
+    MasterMissionExecution(dispatched: true, executionSucceeded: false, verified: true, engine: "mock-linux", outcome: "failed")
+}
+check(failLaunch.executionSucceeded == false, "Verified failure keeps executionSucceeded false")
+
+// No attemptId supplied: fresh unique attemptId on every launch.
+let freshStore = MasterFeedbackStore(fileURL: isolatedDir("fresh").appendingPathComponent("master_feedback_fresh.jsonl"))
+let freshRunner = MasterMissionRunner(store: freshStore)
+guard let freshMission = findImported.first else { fatalError("find missing") }
+let fresh1 = freshRunner.run(freshMission.payload, sourceSchema: freshMission.sourceSchema) { _, _ in
+    MasterMissionExecution(dispatched: true, executionSucceeded: false, engine: "router-pipeline", outcome: "dispatched")
+}
+let fresh2 = freshRunner.run(freshMission.payload, sourceSchema: freshMission.sourceSchema) { _, _ in
+    MasterMissionExecution(dispatched: true, executionSucceeded: false, engine: "router-pipeline", outcome: "dispatched")
+}
+check(fresh1.status == .dispatched && fresh2.status == .dispatched, "Mission without attemptId launches twice")
+check(fresh1.attemptId.hasPrefix("attempt-") && fresh2.attemptId.hasPrefix("attempt-") && fresh1.attemptId != fresh2.attemptId, "Mission without attemptId gets a fresh unique attemptId each launch")
+check(fresh1.attemptId != freshMission.payload.attemptId, "Provisional import id is not reused as attemptId")
+
+// Same attemptId under a different missionId is a different attempt.
+let otherMission = trial37.replacingOccurrences(of: trialMissionId, with: "4d5e6f70-8192-4aa3-8bb4-c5d6e7f80910")
+let otherLaunch = fixRunner.run(importOK(otherMission)[0].payload) { _, _ in
+    MasterMissionExecution(dispatched: true, executionSucceeded: false, engine: "router-pipeline", outcome: "dispatched")
+}
+check(otherLaunch.status == .dispatched && otherLaunch.attemptId == trialAttemptId, "Same attemptId on another missionId is not a duplicate")
+
 print("M5 logic tests: \(passed) passed, \(failed) failed")
 if failed > 0 { exit(1) }

@@ -235,7 +235,8 @@ import Foundation
                 piloesPath: queued.piloesPath,
                 intention: queued.intention,
                 textDetected: false,
-                executionSucceeded: false,
+                // Dispatching a queued mission is a launch state, not a verified result.
+                executionSucceeded: nil,
                 masterIntentionScore: queued.masterIntentionScore,
                 gestureConfidence: queued.gestureConfidence
             )
@@ -832,9 +833,11 @@ import Foundation
                 // The model needs about a second, and a screen that is still moving
                 // starts it over. So ask early rather than wait for certainty.
                 await settle(since: moved, least: jumped ? 0.3 : 0.12, most: jumped ? 2.2 : 1.2)
+                // No captured frame after the gesture means no visual change can be verified.
+                var delta = DeltaResult.unchanged
                 if let afterImage = capture?.latestFrame {
                     let afterFP = await Task.detached(priority: .userInitiated) { FrameDelta.fingerprint(afterImage) }.value
-                    let delta = FrameDelta.compare(beforeFP, afterFP)
+                    delta = FrameDelta.compare(beforeFP, afterFP)
                     lastDelta = delta
                     if !delta.changed { counters["delta-unchanged", default: 0] += 1 }
                     if turn == 0,
