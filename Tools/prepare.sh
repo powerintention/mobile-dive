@@ -34,7 +34,9 @@ cp "$repo/iOS/Native/Reach.rs" src/Reach.rs
 printf '\n#[path="Reach.rs"] mod flight_reach;\n' >>src/lib.rs
 cp "$repo/iOS/Native/Reach.h" "$src/App/"
 if [[ "${FLIGHT_FETCH_LOCKED:-0}" == 1 ]]; then
-    cargo fetch --locked --target aarch64-apple-ios
+    # Fetch every locked crate, including host-only x86_64 deps (cpufeatures 0.3.1)
+    # that `cargo fetch --target aarch64-apple-ios` skips on Intel macOS.
+    cargo fetch --locked
 fi
 IPHONEOS_DEPLOYMENT_TARGET=26.5 CARGO_TARGET_DIR="$d/runtime" cargo build --locked --offline --release --target aarch64-apple-ios >"$d/flight-core.log" 2>&1 || { tail -22 "$d/flight-core.log";exit 1; }
 cp "$d/runtime/aarch64-apple-ios/release/libroamrun_device.a" "$src/"
