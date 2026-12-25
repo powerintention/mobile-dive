@@ -1,0 +1,30 @@
+{
+  "name": "Mobile Dive PI",
+  "subtitle": "Versions PI souveraines de Mobile Dive pour SideStore",
+  "description": "Fork souverain (Apache 2.0) de Mobile Dive, compilé sans extension PacketTunnel ni WidgetKit pour signature sur Apple ID gratuit (SideStore / siboot) avec VPN Loopback externe (10.7.0.1).",
+  "iconURL": "https://raw.githubusercontent.com/powerintention/mobile-dive/main/iOS/App/Assets.xcassets/AppIcon.appiconset/Icon.png",
+  "website": "https://github.com/powerintention/mobile-dive",
+  "version": 2,
+  "nsfw": false,
+  "apps": [
+    {
+      "name": "Mobile Dive PI",
+      "bundleIdentifier": "io.github.powerintention.mobiledive",
+      "developerName": "powerintention",
+      "subtitle": "Agent tactile & vocal iOS/iPadOS (build Apple ID gratuit)",
+      "localizedDescription": "Fork 🕸️PI⛩️ de Mobile Dive sans extension PacketTunnel (utilise votre VPN WireGuard Loopback 10.7.0.1) et sans extension WidgetKit pour une signature simple sur Apple ID gratuit via SideStore ou siboot.",
+      "iconURL": "https://raw.githubusercontent.com/powerintention/mobile-dive/main/iOS/App/Assets.xcassets/AppIcon.appiconset/Icon.png",
+      "category": "utilities",
+      "versions": [],
+      "appPermissions": {
+        "entitlements": [],
+        "privacy": {
+          "NSLocalNetworkUsageDescription": "Pair this device for on-device control while you share your screen with Mobile Dive.",
+          "NSMicrophoneUsageDescription": "Your voice and the shared screen are used during your Mobile Dive session.",
+          "NSCameraUsageDescription": "The WebRTC library supports camera video. Mobile Dive shares only your screen and microphone during a session and does not request camera access."
+        }
+      }
+    }
+  ],
+  "news": []
+}

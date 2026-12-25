@@ -1,4 +1,61 @@
 import Foundation
+#if DIVE_EXTERNAL_VPN
+
+/// Free Apple ID / sideload build: relies on an external VPN (such as
+/// WireGuard Loopback or StosVPN) that routes 10.7.0.1 back to this device.
+/// Never touches NETunnelProviderManager so no packet-tunnel-provider
+/// entitlement is required.
+@MainActor final class RecoveryTunnel {
+    static let providerID = (Bundle.main.bundleIdentifier ?? "io.github.powerintention.mobiledive") + ".route"
+    private(set) var shared = false
+    private(set) var displaced = false
+    enum Launch { case app, control(allowSwitch: Bool) }
+
+    private var loopback: Task<Bool, Never>?
+
+    func checkExistingRoute() {
+        guard loopback == nil else { return }
+        loopback = Task { await LoopbackProbe.returns() }
+    }
+
+    func start(service: UInt16 = FlightPort.usual, launch: Launch = .app) async throws {
+        shared = false
+        displaced = false
+        try Task.checkCancellation()
+        let returns: Bool
+        if let loopback { returns = await loopback.value }
+        else { returns = await LoopbackProbe.returns() }
+        self.loopback = nil
+        try Task.checkCancellation()
+        if returns {
+            shared = true
+            return
+        }
+        throw FlightFault.vpnStart.traced("external-loopback-unreachable")
+    }
+
+    func requestStop() {}
+
+    func close() async -> Bool {
+        loopback?.cancel()
+        loopback = nil
+        shared = false
+        return true
+    }
+
+    func remove() async throws {}
+}
+
+#if DIVE_FLIGHT
+extension RecoveryTunnel {
+    var connected: Bool { shared }
+    func progress() async -> Int { -4 }
+    func follow(_ port: UInt16) async {}
+    func search(_ on: Bool) async {}
+}
+#endif
+
+#else
 @preconcurrency import NetworkExtension
 
 /// The route from this phone back to itself. Never enumerate or modify another
@@ -216,4 +273,6 @@ extension RecoveryTunnel {
         resume.resume(returning:packet)
     }
 }
+#endif
+
 #endif

@@ -1,0 +1,156 @@
+name: Build MobileDive IPA (Sideload)
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: 'Optional tag to publish a GitHub Release and update source.json (e.g. v1.0.1-pi-m1)'
+        required: false
+        default: ''
+
+permissions:
+  contents: write
+
+env:
+  CARGO_BUILD_JOBS: '2'
+  RUST_TOOLCHAIN: '1.95.0'
+
+jobs:
+  build-ipa:
+    runs-on: xcode-27
+    timeout-minutes: 45
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Select Xcode 27
+        run: |
+          set -euo pipefail
+          ls -d /Applications/Xcode*.app || true
+          if [[ -d /Applications/Xcode_27.3.app ]]; then
+            sudo xcode-select -s /Applications/Xcode_27.3.app/Contents/Developer
+          elif compgen -G "/Applications/Xcode_27*.app" >/dev/null; then
+            latest=$(ls -d /Applications/Xcode_27*.app | sort -V | tail -n 1)
+            sudo xcode-select -s "$latest/Contents/Developer"
+          fi
+          xcodebuild -version
+          xcodebuild -showsdks
+
+      - name: Ensure XcodeGen and Rust 1.95.0 (aarch64-apple-ios)
+        run: |
+          set -euo pipefail
+          if ! command -v xcodegen >/dev/null 2>&1; then
+            brew install xcodegen
+          fi
+          xcodegen --version
+          if ! command -v rustup >/dev/null 2>&1; then
+            curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --default-toolchain "${RUST_TOOLCHAIN}"
+            echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+            export PATH="$HOME/.cargo/bin:$PATH"
+          fi
+          rustup toolchain install "${RUST_TOOLCHAIN}" --profile minimal
+          rustup default "${RUST_TOOLCHAIN}"
+          rustup target add aarch64-apple-ios --toolchain "${RUST_TOOLCHAIN}"
+          rustc --version
+          cargo --version
+
+      - name: Prepare Rust core, WebRTC SDK, and Xcode project
+        env:
+          FLIGHT_FETCH_LOCKED: '1'
+        run: |
+          set -euo pipefail
+          bash Tools/prepare.sh
+
+      - name: Archive MobileDive (unsigned)
+        run: |
+          set -euo pipefail
+          xcodebuild             -project build/TestFlight/src/MobileDive.xcodeproj             -scheme MobileDive             -configuration Release             -destination 'generic/platform=iOS'             -archivePath build/MobileDive.xcarchive             archive             CODE_SIGNING_ALLOWED=NO             CODE_SIGNING_REQUIRED=NO             CODE_SIGN_IDENTITY=""             AD_HOC_CODE_SIGNING_ALLOWED=YES
+
+      - name: Verify unsigned archive
+        run: |
+          set -euo pipefail
+          python3 Tests/Flight/archive.py build/MobileDive.xcarchive --unsigned
+
+      - name: Package MobileDive.ipa and extract metadata
+        id: pkg
+        run: |
+          set -euo pipefail
+          rm -rf build/ipa-stage MobileDive.ipa
+          mkdir -p build/ipa-stage/Payload
+          cp -a build/MobileDive.xcarchive/Products/Applications/MobileDive.app build/ipa-stage/Payload/
+          (cd build/ipa-stage && zip -qry ../../MobileDive.ipa Payload)
+
+          INFO="build/ipa-stage/Payload/MobileDive.app/Info.plist"
+          VERSION=$(/usr/libexec/PlistBuddy -c "Print :CFBundleShortVersionString" "$INFO")
+          BUILD=$(/usr/libexec/PlistBuddy -c "Print :CFBundleVersion" "$INFO")
+          MIN_OS=$(/usr/libexec/PlistBuddy -c "Print :MinimumOSVersion" "$INFO")
+          BUNDLE_ID=$(/usr/libexec/PlistBuddy -c "Print :CFBundleIdentifier" "$INFO")
+          SHA256=$(shasum -a 256 MobileDive.ipa | awk '{print $1}')
+          SIZE=$(stat -f%z MobileDive.ipa)
+
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "build=$BUILD" >> "$GITHUB_OUTPUT"
+          echo "min_os=$MIN_OS" >> "$GITHUB_OUTPUT"
+          echo "bundle_id=$BUNDLE_ID" >> "$GITHUB_OUTPUT"
+          echo "sha256=$SHA256" >> "$GITHUB_OUTPUT"
+          echo "size=$SIZE" >> "$GITHUB_OUTPUT"
+
+          echo "Packaged MobileDive.ipa: $BUNDLE_ID v$VERSION ($BUILD), minOS=$MIN_OS, size=$SIZE, sha256=$SHA256"
+
+      - name: Upload MobileDive.ipa artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: MobileDive-ipa
+          path: MobileDive.ipa
+          retention-days: 30
+
+      - name: Publish GitHub Release and update SideStore source.json
+        if: startsWith(github.ref, 'refs/tags/v') || inputs.release_tag != ''
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          TAG="${{ inputs.release_tag }}"
+          if [[ -z "$TAG" ]]; then
+            TAG="${GITHUB_REF_NAME}"
+          fi
+          VERSION="${{ steps.pkg.outputs.version }}"
+          BUILD="${{ steps.pkg.outputs.build }}"
+          MIN_OS="${{ steps.pkg.outputs.min_os }}"
+          SHA256="${{ steps.pkg.outputs.sha256 }}"
+          SIZE="${{ steps.pkg.outputs.size }}"
+          DOWNLOAD_URL="https://github.com/${GITHUB_REPOSITORY}/releases/download/${TAG}/MobileDive.ipa"
+
+          NOTES=$(cat <<EOF
+          ## Mobile Dive PI ${VERSION} (build ${BUILD}) — Jalon M1 (Apple ID gratuit)
+
+          - **Sans extension `MobileDiveRoute` (`packet-tunnel-provider`)** : utilise votre VPN externe renvoyant `10.7.0.1` (WireGuard `Loopback`, StosVPN, sing-box…).
+          - **Sans extension `DiveControls`** : 1 seul App ID consommé sur Apple ID gratuit, aucun entitlement multi-groupe.
+          - **Bundle ID** : `io.github.powerintention.mobiledive`
+          - **Compatibilité** : iPhone & iPad (`UIDeviceFamily = [1, 2]`), iOS/iPadOS ${MIN_OS}+
+          - **Taille** : ${SIZE} octets
+          - **SHA-256** : `${SHA256}`
+          EOF
+          )
+
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" MobileDive.ipa --clobber
+            gh release edit "$TAG" --title "Mobile Dive PI ${VERSION} (build ${BUILD})" --notes "$NOTES"
+          else
+            gh release create "$TAG" MobileDive.ipa --title "Mobile Dive PI ${VERSION} (build ${BUILD})" --notes "$NOTES"
+          fi
+
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git fetch origin main
+          git checkout -B main origin/main
+          python3 tools/update_source.py             --source source.json             --ipa MobileDive.ipa             --version "$VERSION"             --build "$BUILD"             --min-os "$MIN_OS"             --download-url "$DOWNLOAD_URL"             --description "Mobile Dive PI ${VERSION} · build ${BUILD} (tag ${TAG}). Build Apple ID gratuit sans PacketTunnel ni WidgetKit, compatible VPN Loopback (10.7.0.1). SHA-256 ${SHA256}."
+          git add source.json
+          if ! git diff --cached --quiet; then
+            git commit -m "chore(sidestore): update source.json for ${TAG} [skip ci]"
+            git push origin main
+          fi

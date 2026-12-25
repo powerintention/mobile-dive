@@ -67,11 +67,19 @@ extension FlightFault {
         message: "iOS needs your approval to add Mobile Dive Local. It only connects this iPhone to itself.",
         steps: ["Tap Try again, then Allow, and enter your passcode.",
                 "On a work or school iPhone, an administrator may block VPNs."])
+#if DIVE_EXTERNAL_VPN
+    static let vpnStart = Self(code: 21, title: "Connect your Loopback VPN",
+        message: "This sideload build of Mobile Dive uses your external VPN to route 10.7.0.1 back to this device (for example WireGuard Loopback).",
+        steps: ["Open WireGuard (or StosVPN / sing-box) and turn on your Loopback VPN profile.",
+                "Wait 2–3 seconds for the VPN badge to appear.",
+                "Return to Mobile Dive and tap Try again."])
+#else
     static let vpnStart = Self(code: 21, title: "The local VPN didn’t start",
         message: "Another VPN or a VPN rule may be holding the connection.",
         steps: ["In Settings → General → VPN & Device Management, disconnect other VPNs.",
                 "Turn off Connect On Demand for any VPN that keeps coming back.",
                 "Tap Try again."])
+#endif
     static let vpnLost = Self(code: 22, title: "The local VPN stopped",
         message: "Something turned off Mobile Dive Local while it was in use. That’s usually another VPN reconnecting.",
         steps: ["Turn off Connect On Demand for your other VPN, or disconnect it for now.",
