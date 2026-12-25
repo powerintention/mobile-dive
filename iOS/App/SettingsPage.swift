@@ -1,5 +1,7 @@
 import AVFAudio
 import SwiftUI
+import UIKit
+import UniformTypeIdentifiers
 import UserNotifications
 
 /// What to do once the page has closed. Setup needs the screen to itself.
@@ -344,6 +346,11 @@ struct PiloesMvpSettingsSection: View {
     @State private var pendingAttempt = MasterFeedbackStore.shared.latestPendingAttempt()
     @State private var confirmingClear = false
     @State private var statusNote: String?
+    @State private var importingMission = false
+    @State private var missionDraft = ""
+    @State private var importedMissions: [ImportedMasterMission] = []
+    @State private var selectedMission = 0
+    @State private var exportText = ""
 
     private var thresholdLabel: String {
         let mode = masterThreshold >= MasterChoice.strictThreshold ? "Strict" : "MVP"
@@ -412,6 +419,87 @@ struct PiloesMvpSettingsSection: View {
                     .accessibilityIdentifier("flight.masterFeedbackNo")
                 }
             }
+            Button { importingMission = true } label: {
+                FlightRow(
+                    title: "Importer une mission JSON",
+                    note: "Fichier .json de la Master (M5 ou PILOES-Missions-36/37)",
+                    icon: "square.and.arrow.down.fill",
+                    hue: .mint
+                )
+            }
+            .buttonStyle(RowButton())
+            .accessibilityIdentifier("flight.masterMissionImport")
+            .fileImporter(isPresented: $importingMission, allowedContentTypes: [.json, .plainText, .text]) { selection in
+                importMissionFile(selection)
+            }
+            VStack(alignment: .leading, spacing: 8) {
+                Text("Ou collez / saisissez une mission")
+                    .font(.subheadline.weight(.medium))
+                TextField("JSON de mission, ou intention (ex. trouve budget)", text: $missionDraft, axis: .vertical)
+                    .lineLimit(2...6)
+                    .textInputAutocapitalization(.never)
+                    .autocorrectionDisabled()
+                    .accessibilityIdentifier("flight.masterMissionDraft")
+                HStack(spacing: 8) {
+                    Button("Charger") { loadMissionDraft() }
+                        .buttonStyle(.bordered)
+                        .disabled(missionDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                        .accessibilityIdentifier("flight.masterMissionLoad")
+                    Button("Coller") {
+                        if let pasted = UIPasteboard.general.string { missionDraft = pasted }
+                    }
+                    .buttonStyle(.bordered)
+                    .accessibilityIdentifier("flight.masterMissionPaste")
+                }
+            }
+            .padding(.vertical, 4)
+            if !importedMissions.isEmpty {
+                if importedMissions.count > 1 {
+                    Picker("Mission", selection: $selectedMission) {
+                        ForEach(Array(importedMissions.enumerated()), id: \.offset) { index, item in
+                            Text(verbatim: item.payload.intention).tag(index)
+                        }
+                    }
+                    .pickerStyle(.menu)
+                }
+                if let item = selectedImportedMission {
+                    FlightRow(
+                        title: "Mission chargée",
+                        note: LocalizedStringKey(missionSummary(item)),
+                        icon: "target",
+                        hue: .lilac
+                    )
+                }
+            }
+            Button { launchSelectedMission() } label: {
+                FlightRow(
+                    title: "Lancer la mission",
+                    note: "Enregistre la tentative réelle : Oui / Non s’activent pour cette mission",
+                    icon: "play.circle.fill",
+                    hue: .mint
+                )
+            }
+            .buttonStyle(RowButton())
+            .disabled(importedMissions.isEmpty)
+            .opacity(importedMissions.isEmpty ? 0.5 : 1)
+            .accessibilityIdentifier("flight.masterMissionLaunch")
+            Button { exportReport() } label: {
+                FlightRow(
+                    title: "Copier / Exporter le bilan JSONL",
+                    note: "Copie le bilan vérifié, à coller dans PILOES-Missions-37",
+                    icon: "doc.on.doc.fill",
+                    hue: .sky
+                )
+            }
+            .buttonStyle(RowButton())
+            .accessibilityIdentifier("flight.masterReportExport")
+            if !exportText.isEmpty {
+                ShareLink(item: exportText) {
+                    FlightRow(title: "Partager le bilan JSONL", icon: "square.and.arrow.up", hue: .sky)
+                }
+                .buttonStyle(RowButton())
+                .accessibilityIdentifier("flight.masterReportShare")
+            }
             Button { confirmingClear = true } label: {
                 FlightRow(
                     title: "Effacer le journal Master",
@@ -437,6 +525,89 @@ struct PiloesMvpSettingsSection: View {
         .onAppear {
             refreshFeedback()
         }
+    }
+
+    private var selectedImportedMission: ImportedMasterMission? {
+        importedMissions.indices.contains(selectedMission) ? importedMissions[selectedMission] : nil
+    }
+
+    private func missionSummary(_ item: ImportedMasterMission) -> String {
+        let path = item.payload.piloesPath.joined(separator: " → ")
+        let decision: String
+        switch item.decision {
+        case .autoExecute: decision = "exécution automatique (≥ seuil)"
+        case .askHuman: decision = "arbitrage humain requis (sous le seuil)"
+        case .rejected: decision = "refusée"
+        }
+        let assumed = item.assumedMasterScore ? " · score Master absent, 0,60 supposé" : String(format: " · score Master %.2f", item.payload.masterIntentionScore)
+        return "\(path) · \(item.payload.intention) · \(item.payload.missionId)\n\(decision)\(assumed)"
+    }
+
+    private func acceptImport(_ result: Result<[ImportedMasterMission], MasterMissionImportError>, source: String) {
+        switch result {
+        case .success(let missions):
+            importedMissions = missions
+            selectedMission = 0
+            statusNote = "\(missions.count) mission\(missions.count > 1 ? "s" : "") chargée\(missions.count > 1 ? "s" : "") depuis \(source). Touchez « Lancer la mission »."
+        case .failure(let error):
+            importedMissions = []
+            selectedMission = 0
+            statusNote = error.message
+        }
+    }
+
+    private func importMissionFile(_ selection: Result<URL, Error>) {
+        do {
+            let url = try selection.get()
+            let scoped = url.startAccessingSecurityScopedResource()
+            defer { if scoped { url.stopAccessingSecurityScopedResource() } }
+            let handle = try FileHandle(forReadingFrom: url)
+            defer { try? handle.close() }
+            let data = try handle.read(upToCount: MasterMissionImporter.maxBytes + 1) ?? Data()
+            acceptImport(MasterMissionImporter.parse(data: data), source: url.lastPathComponent)
+        } catch {
+            importedMissions = []
+            statusNote = "Import interrompu. Aucune mission chargée."
+        }
+    }
+
+    private func loadMissionDraft() {
+        let text = missionDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !text.isEmpty else { return }
+        if text.hasPrefix("{") || text.hasPrefix("[") {
+            acceptImport(MasterMissionImporter.parse(text: text), source: "le texte collé")
+        } else {
+            let payload = MasterMissionImporter.quickMission(intention: text)
+            let decision = DualScoreGate.evaluate(payload, masterThreshold: MasterChoice.threshold)
+            importedMissions = [ImportedMasterMission(payload: payload, decision: decision, sourceSchema: nil, assumedMasterScore: true)]
+            selectedMission = 0
+            statusNote = "Mission rapide chargée : \(text). Touchez « Lancer la mission »."
+        }
+    }
+
+    private func launchSelectedMission() {
+        guard importedMissions.indices.contains(selectedMission) else {
+            statusNote = "Chargez d’abord une mission JSON."
+            return
+        }
+        let item = importedMissions[selectedMission]
+        let result = MasterMissionSession.shared.launch(item.payload, sourceSchema: item.sourceSchema)
+        statusNote = result.message
+        refreshFeedback()
+    }
+
+    private func exportReport() {
+        let text = MasterFeedbackStore.shared.exportReportJSONL()
+        guard !text.isEmpty else {
+            exportText = ""
+            statusNote = "Aucun bilan Master à exporter pour l’instant."
+            return
+        }
+        exportText = text
+        UIPasteboard.general.string = text
+        let count = text.split(whereSeparator: \.isNewline).count
+        statusNote = "Bilan JSONL copié (\(count) ligne\(count > 1 ? "s" : "")). Collez-le dans PILOES-Missions-37, ou partagez-le."
+        refreshFeedback()
     }
 
     /// Exact mission awaiting a Oui / Non vote, or a clear "none" message.

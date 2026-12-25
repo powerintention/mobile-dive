@@ -117,6 +117,8 @@ import Foundation
                         }
                     }
                     try await onConnected?()
+                MasterMissionSession.shared.attach(self)
+                runQueuedMasterMission()
                 }
                 while let words = try await ears.next() {
                     guard active else { return }
@@ -147,6 +149,7 @@ import Foundation
 
     func close() {
         active = false
+        MasterMissionSession.shared.detach(self)
         microphone.stop()
         cancelActiveGesture()
         pump?.cancel(); pump = nil
@@ -183,6 +186,61 @@ import Foundation
     func answer(_ id: UUID, _ yes: Bool) {
         guard asked?.id == id, asked?.yes == nil else { return }
         asked?.yes = yes
+    }
+
+    // MARK: M5 Master mission launch
+
+    /// Validates a Master mission through DualScoreGate, registers a fresh real attempt in
+    /// MasterFeedbackStore, runs its intention through the standard pipeline (Set-of-Mark,
+    /// Shortcuts / a-Shell, instant moves, macros, M4 replay, then the LLM, all behind SafetyGate)
+    /// and records the automatic outcome, so Oui / Non bind to this exact attempt.
+    func runMasterMission(_ payload: MasterMissionPayload, sourceSchema: String? = nil) -> MasterMissionLaunchResult {
+        MasterMissionRunner(store: .shared).run(
+            payload,
+            queuedWhenNotDispatched: true,
+            sourceSchema: sourceSchema
+        ) { [weak self] intention, _ in
+            guard let self, self.dispatchMasterIntention(intention) else {
+                return MasterMissionExecution(
+                    dispatched: false, executionSucceeded: false, engine: "none", outcome: "not-dispatched"
+                )
+            }
+            return MasterMissionExecution(
+                dispatched: true, executionSucceeded: false, engine: "router-pipeline", outcome: "dispatched"
+            )
+        }
+    }
+
+    /// Same priority order as a final heard sentence. True when the live pipeline took the intention.
+    private func dispatchMasterIntention(_ intention: String) -> Bool {
+        let words = intention.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard active, !words.isEmpty, words.utf8.count <= 4000 else { return false }
+        quietAt = now
+        counters["master-mission", default: 0] += 1
+        if !handleSetOfMark(words), !handleShortcutsBridge(words), !instantly(words), !handleMacroCommand(words), !replayMacro(words), !replayLearned(words) {
+            line.moved()
+            begin(words, gate: Gate(open: true))
+        }
+        return true
+    }
+
+    /// Runs missions launched from Settings while no session was live, reusing their registered attempt.
+    private func runQueuedMasterMission() {
+        guard active else { return }
+        for queued in MasterMissionSession.shared.takeQueued() {
+            let ok = dispatchMasterIntention(queued.intention)
+            MasterFeedbackStore.shared.recordAutomaticOutcome(
+                missionId: queued.missionId,
+                attemptId: queued.attemptId,
+                piloesPath: queued.piloesPath,
+                intention: queued.intention,
+                textDetected: false,
+                executionSucceeded: false,
+                masterIntentionScore: queued.masterIntentionScore,
+                gestureConfidence: queued.gestureConfidence
+            )
+            timings.append("master mission \(queued.missionId) \(ok ? "dispatched" : "not dispatched") from queue")
+        }
     }
 
     // MARK: Listening
@@ -1221,5 +1279,54 @@ final class RouterEars: @unchecked Sendable {
     func close() {
         socket.cancel(with: .normalClosure, reason: nil)
         session.invalidateAndCancel()
+    }
+}
+
+/// Live RouterCall reachable from Settings, plus missions waiting for the next live session.
+@MainActor final class MasterMissionSession {
+    static let shared = MasterMissionSession()
+    private weak var call: RouterCall?
+    private var queued: [PendingMissionAttempt] = []
+
+    func attach(_ call: RouterCall) { self.call = call }
+
+    func detach(_ call: RouterCall) {
+        if self.call === call { self.call = nil }
+    }
+
+    var hasLiveCall: Bool { call?.alive == true }
+
+    /// Launches from Settings: through the live RouterCall when a session is running,
+    /// otherwise registers the real attempt and queues the intention for the next session.
+    func launch(_ payload: MasterMissionPayload, sourceSchema: String? = nil) -> MasterMissionLaunchResult {
+        if let call, call.alive {
+            return call.runMasterMission(payload, sourceSchema: sourceSchema)
+        }
+        let result = MasterMissionRunner(store: .shared).run(
+            payload,
+            queuedWhenNotDispatched: true,
+            sourceSchema: sourceSchema
+        ) { _, _ in
+            MasterMissionExecution(dispatched: false, executionSucceeded: false, engine: "none", outcome: "not-dispatched")
+        }
+        if result.status == .queued {
+            queued.append(PendingMissionAttempt(
+                missionId: result.missionId,
+                attemptId: result.attemptId,
+                piloesPath: result.piloesPath,
+                intention: result.intention,
+                masterIntentionScore: payload.masterIntentionScore,
+                gestureConfidence: payload.gestureConfidence,
+                recordedAt: Date()
+            ))
+            if queued.count > 20 { queued.removeFirst(queued.count - 20) }
+        }
+        return result
+    }
+
+    func takeQueued() -> [PendingMissionAttempt] {
+        let items = queued
+        queued.removeAll()
+        return items
     }
 }

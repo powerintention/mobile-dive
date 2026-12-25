@@ -615,7 +615,125 @@ final class MasterFeedbackStore: @unchecked Sendable {
         demotedMissionIds.removeAll()
         demotedIntentions.removeAll()
         attempts.removeAll()
+        reportLines.removeAll()
+        reportLinesLoaded = true
+        try? FileManager.default.removeItem(at: reportLinesURL)
         return backedUp
+    }
+
+
+    // MARK: Mission reports (persisted next to master_feedback.jsonl)
+
+    private var reportLines: [String] = []
+    private var reportLinesLoaded = false
+
+    private var reportLinesURL: URL {
+        fileURL.deletingLastPathComponent().appendingPathComponent("master_reports.jsonl")
+    }
+
+    /// Stores a mission report together with its attributed export line. Returns the JSON line.
+    @discardableResult
+    func recordMissionReport(
+        _ report: MasterMissionReport,
+        intention: String,
+        decision: String,
+        masterIntentionScore: Double,
+        gestureConfidence: Double,
+        findTarget: String? = nil
+    ) -> String {
+        let mission: MasterMissionReportLine.FindMission? = findTarget.map {
+            MasterMissionReportLine.FindMission(schema: "piloes.find.v1", id: report.missionId, path: report.piloesPath, target: $0)
+        }
+        let line = MasterMissionReportLine(
+            schema: "piloes.master.report.v1",
+            kind: "mission-report",
+            missionId: report.missionId,
+            attemptId: report.attemptId,
+            piloesPath: report.piloesPath,
+            intention: intention,
+            actTime: report.actTime,
+            engine: report.engine,
+            gesturesCount: report.gesturesCount,
+            llmCallsCount: report.llmCallsCount,
+            outcome: report.outcome,
+            decision: decision,
+            masterIntentionScore: masterIntentionScore,
+            gestureConfidence: gestureConfidence,
+            timestamp: report.timestamp,
+            mission: mission
+        )
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys]
+        let text = (try? encoder.encode(line)).flatMap { String(data: $0, encoding: .utf8) } ?? ""
+        lock.lock()
+        defer { lock.unlock() }
+        loadReportLinesLocked()
+        reports.append(report)
+        guard !text.isEmpty else { return text }
+        reportLines.append(text)
+        let fm = FileManager.default
+        do {
+            try fm.createDirectory(at: reportLinesURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+            let data = Data((text + "\n").utf8)
+            if fm.fileExists(atPath: reportLinesURL.path) {
+                let handle = try FileHandle(forWritingTo: reportLinesURL)
+                defer { try? handle.close() }
+                try handle.seekToEnd()
+                try handle.write(contentsOf: data)
+            } else {
+                try data.write(to: reportLinesURL, options: .atomic)
+            }
+        } catch {
+            storageHealthy = false
+        }
+        return text
+    }
+
+    /// Caller must hold lock.
+    private func loadReportLinesLocked() {
+        guard !reportLinesLoaded else { return }
+        reportLinesLoaded = true
+        guard let data = try? Data(contentsOf: reportLinesURL), let content = String(data: data, encoding: .utf8) else { return }
+        let decoder = JSONDecoder()
+        for line in content.split(whereSeparator: \.isNewline) {
+            let text = String(line)
+            guard let lineData = text.data(using: .utf8),
+                  (try? decoder.decode(MasterMissionReportLine.self, from: lineData)) != nil else { continue }
+            reportLines.append(text)
+        }
+    }
+
+    /// Sovereign JSONL for the Master: every automatic outcome, every human Oui / Non vote
+    /// (as stored in master_feedback.jsonl) followed by the mission report lines.
+    func exportReportJSONL() -> String {
+        lock.lock()
+        defer { lock.unlock() }
+        loadReportLinesLocked()
+        var lines: [String] = []
+        if let data = try? Data(contentsOf: fileURL), let content = String(data: data, encoding: .utf8) {
+            lines += content.split(whereSeparator: \.isNewline).map(String.init).filter { !$0.trimmingCharacters(in: .whitespaces).isEmpty }
+        } else {
+            let encoder = JSONEncoder()
+            encoder.outputFormatting = [.sortedKeys]
+            lines += events.compactMap { event in
+                (try? encoder.encode(event)).flatMap { String(data: $0, encoding: .utf8) }
+            }
+        }
+        lines += reportLines
+        // Reports recorded through the older in-memory API and not already exported as lines.
+        let exportedAttempts = Set(reportLines.compactMap { line -> String? in
+            guard let data = line.data(using: .utf8),
+                  let decoded = try? JSONDecoder().decode(MasterMissionReportLine.self, from: data) else { return nil }
+            return decoded.missionId + "|" + decoded.attemptId
+        })
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys]
+        for report in reports where !exportedAttempts.contains(report.missionId + "|" + report.attemptId) {
+            if let data = try? encoder.encode(report), let text = String(data: data, encoding: .utf8) {
+                lines.append(text)
+            }
+        }
+        return lines.isEmpty ? "" : lines.joined(separator: "\n") + "\n"
     }
 
     // MARK: Private helpers
@@ -725,5 +843,579 @@ final class MasterFeedbackStore: @unchecked Sendable {
         } catch {
             storageHealthy = false
         }
+    }
+}
+
+// MARK: - M5 Master JSON mission import (native M5 JSON + PILOES-Missions-36/37 exports)
+
+/// One imported mission plus its DualScoreGate decision (auto-execute, ask the human, or rejected).
+struct ImportedMasterMission: Sendable, Equatable {
+    let payload: MasterMissionPayload
+    let decision: MissionDecision
+    /// Source schema when the file declared one (e.g. "piloes.find.v1").
+    let sourceSchema: String?
+    /// True when the file carried no Master Intention score, so the MVP floor 0.60 was assumed.
+    let assumedMasterScore: Bool
+}
+
+enum MasterMissionImportError: Error, Sendable, Equatable {
+    case empty
+    case tooLarge
+    case malformedJSON
+    case noMissionFound
+    /// At least one mission failed DualScoreGate validation (SafetyGate bypass, permission escalation, empty fields…).
+    case rejected([MissionValidationError])
+
+    var message: String {
+        switch self {
+        case .empty: return "Aucun contenu JSON."
+        case .tooLarge: return "Fichier trop volumineux (256 Ko maximum)."
+        case .malformedJSON: return "JSON illisible ou mal formé."
+        case .noMissionFound: return "Aucune mission trouvée dans ce JSON."
+        case .rejected(let errors):
+            let reasons = errors.map { error -> String in
+                switch error {
+                case .emptyMissionId: return "identifiant de mission vide ou générique"
+                case .emptyAttemptId: return "identifiant de tentative vide"
+                case .emptyPiloesPath: return "chemin PILOES vide"
+                case .emptyIntention: return "intention vide"
+                case .safetyGateBypassAttempted: return "tentative de désactiver SafetyGate"
+                case .permissionEscalationAttempted(let list): return "escalade de permissions (\(list.joined(separator: ", ")))"
+                case .scoreOutOfRange: return "score hors de 0…1"
+                }
+            }
+            return "Mission refusée : " + reasons.joined(separator: " ; ") + "."
+        }
+    }
+}
+
+/// Tolerant, offline JSON mission importer.
+/// Accepts a single mission object, an array, a wrapper with a mission or missions key,
+/// camelCase or snake_case keys, JSONL, and piloes.find.v1 missions exported by PILOES-Missions-36/37
+/// (schema, id, path, target).
+/// Every mission goes through DualScoreGate.validate; any rejected mission rejects the import.
+enum MasterMissionImporter {
+    static let maxBytes = 256 * 1024
+
+    static func parse(
+        data: Data,
+        deviceAllowed: Set<MasterCapability> = MasterCapability.defaultDeviceAllowed,
+        masterThreshold: Double = MasterChoice.threshold,
+        gestureThreshold: Double = DualScoreGate.defaultGestureThreshold
+    ) -> Result<[ImportedMasterMission], MasterMissionImportError> {
+        guard !data.isEmpty else { return .failure(.empty) }
+        guard data.count <= maxBytes else { return .failure(.tooLarge) }
+        var bytes = data
+        if bytes.starts(with: [0xEF, 0xBB, 0xBF]) { bytes = bytes.dropFirst(3) }
+        guard let text = String(data: bytes, encoding: .utf8) else { return .failure(.malformedJSON) }
+        return parse(text: text, deviceAllowed: deviceAllowed, masterThreshold: masterThreshold, gestureThreshold: gestureThreshold)
+    }
+
+    static func parse(
+        text: String,
+        deviceAllowed: Set<MasterCapability> = MasterCapability.defaultDeviceAllowed,
+        masterThreshold: Double = MasterChoice.threshold,
+        gestureThreshold: Double = DualScoreGate.defaultGestureThreshold
+    ) -> Result<[ImportedMasterMission], MasterMissionImportError> {
+        var trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.hasPrefix("\u{FEFF}") { trimmed.removeFirst() }
+        guard !trimmed.isEmpty else { return .failure(.empty) }
+        guard trimmed.utf8.count <= maxBytes else { return .failure(.tooLarge) }
+
+        var roots: [Any] = []
+        if let data = trimmed.data(using: .utf8),
+           let object = try? JSONSerialization.jsonObject(with: data, options: [.fragmentsAllowed]) {
+            roots = [object]
+        } else {
+            // JSONL: one JSON value per line.
+            for line in trimmed.split(whereSeparator: \.isNewline) {
+                let piece = line.trimmingCharacters(in: .whitespaces)
+                guard !piece.isEmpty else { continue }
+                guard let data = piece.data(using: .utf8),
+                      let object = try? JSONSerialization.jsonObject(with: data, options: [.fragmentsAllowed]) else {
+                    return .failure(.malformedJSON)
+                }
+                roots.append(object)
+            }
+            if roots.isEmpty { return .failure(.malformedJSON) }
+        }
+
+        var objects: [[String: Any]] = []
+        for root in roots {
+            guard collect(root, into: &objects, depth: 0) else { return .failure(.noMissionFound) }
+        }
+        guard !objects.isEmpty else { return .failure(.noMissionFound) }
+        guard objects.count <= 200 else { return .failure(.tooLarge) }
+
+        var imported: [ImportedMasterMission] = []
+        var rejections: [MissionValidationError] = []
+        for object in objects {
+            let mission = decode(object, masterThreshold: masterThreshold)
+            if MissionAttribution.isUnattributed(mission.payload.missionId) {
+                rejections.append(.emptyMissionId)
+                continue
+            }
+            if case .failure(let error) = DualScoreGate.validate(mission.payload, deviceAllowed: deviceAllowed) {
+                rejections.append(error)
+                continue
+            }
+            let decision = DualScoreGate.evaluate(
+                mission.payload,
+                deviceAllowed: deviceAllowed,
+                masterThreshold: masterThreshold,
+                gestureThreshold: gestureThreshold
+            )
+            imported.append(ImportedMasterMission(
+                payload: mission.payload,
+                decision: decision,
+                sourceSchema: mission.schema,
+                assumedMasterScore: mission.assumedScore
+            ))
+        }
+        if !rejections.isEmpty { return .failure(.rejected(rejections)) }
+        return .success(imported)
+    }
+
+    /// Builds a local quick mission from a typed intention (paste field without JSON).
+    static func quickMission(
+        intention: String,
+        piloesPath: [String] = ["PILOES", "Mobile Dive", "Mission rapide"]
+    ) -> MasterMissionPayload {
+        MasterMissionPayload(
+            missionId: "mission-" + UUID().uuidString.lowercased(),
+            attemptId: "import-" + UUID().uuidString.lowercased(),
+            piloesPath: piloesPath,
+            intention: intention.trimmingCharacters(in: .whitespacesAndNewlines),
+            targetApp: nil,
+            allowedCapabilities: MasterCapability.allCases,
+            masterIntentionScore: MasterChoice.defaultThreshold,
+            gestureConfidence: 1.0
+        )
+    }
+
+    // MARK: Helpers
+
+    private static func normalizedKey(_ key: String) -> String {
+        key.lowercased().filter { $0 != "_" && $0 != "-" && $0 != " " }
+    }
+
+    private static func value(_ object: [String: Any], _ names: [String]) -> Any? {
+        for name in names {
+            for (key, val) in object where normalizedKey(key) == name {
+                if val is NSNull { continue }
+                return val
+            }
+        }
+        return nil
+    }
+
+    private static func collect(_ node: Any, into objects: inout [[String: Any]], depth: Int) -> Bool {
+        guard depth < 6 else { return false }
+        if let array = node as? [Any] {
+            guard !array.isEmpty else { return false }
+            for item in array {
+                guard collect(item, into: &objects, depth: depth + 1) else { return false }
+            }
+            return true
+        }
+        guard let object = node as? [String: Any] else { return false }
+        if let wrapped = value(object, ["missions", "missionlist"]) {
+            return collect(wrapped, into: &objects, depth: depth + 1)
+        }
+        if let wrapped = value(object, ["mission", "payload", "brief"]), wrapped is [String: Any] || wrapped is [Any] {
+            if var inner = wrapped as? [String: Any] {
+                // Keep outer scores or permission flags when the inner mission doesn't carry them.
+                for (key, val) in object where !["mission", "payload", "brief"].contains(normalizedKey(key)) {
+                    if inner[key] == nil { inner[key] = val }
+                }
+                objects.append(inner)
+                return true
+            }
+            return collect(wrapped, into: &objects, depth: depth + 1)
+        }
+        objects.append(object)
+        return true
+    }
+
+    private static func isJSONBool(_ n: NSNumber) -> Bool {
+        let code = String(cString: n.objCType)
+        return code == "c" || code == "B"
+    }
+
+    private static func string(_ any: Any?) -> String? {
+        if let s = any as? String { return s }
+        if let n = any as? NSNumber, !isJSONBool(n) { return n.stringValue }
+        return nil
+    }
+
+    private static func strings(_ any: Any?) -> [String]? {
+        if let list = any as? [Any] { return list.compactMap { string($0) } }
+        if let s = any as? String {
+            return s.components(separatedBy: CharacterSet(charactersIn: "/\u{203A}>\u{2192}"))
+                .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                .filter { !$0.isEmpty }
+        }
+        return nil
+    }
+
+    private static func number(_ any: Any?) -> Double? {
+        if let n = any as? NSNumber, !isJSONBool(n) { return n.doubleValue }
+        if let s = any as? String {
+            let cleaned = s.replacingOccurrences(of: ",", with: ".")
+                .replacingOccurrences(of: "%", with: "")
+                .trimmingCharacters(in: .whitespaces)
+            guard var v = Double(cleaned) else { return nil }
+            if s.contains("%") || v > 1.0 { v /= 100.0 }
+            return v
+        }
+        return nil
+    }
+
+    private static func boolean(_ any: Any?) -> Bool? {
+        if let n = any as? NSNumber { return n.boolValue }
+        if let s = any as? String {
+            switch s.trimmingCharacters(in: .whitespaces).lowercased() {
+            case "true", "yes", "oui", "1": return true
+            case "false", "no", "non", "0": return false
+            default: return nil
+            }
+        }
+        return nil
+    }
+
+    private static func capability(_ raw: String) -> MasterCapability? {
+        switch normalizedKey(raw) {
+        case "tap", "click", "touch": return .tap
+        case "scroll", "swipe": return .scroll
+        case "type", "text", "input": return .type
+        case "openapp", "open", "launchapp": return .openApp
+        case "runshortcut", "shortcut", "shortcuts": return .runShortcut
+        case "runashell", "ashell", "ashellmini", "shell": return .runAShell
+        case "readscreen", "read", "screen", "vision": return .readScreen
+        default: return MasterCapability(rawValue: raw)
+        }
+    }
+
+    private static func decode(
+        _ object: [String: Any],
+        masterThreshold: Double
+    ) -> (payload: MasterMissionPayload, schema: String?, assumedScore: Bool) {
+        let schema = string(value(object, ["schema"]))
+        let missionId = string(value(object, ["missionid", "id"]))?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let attemptId = string(value(object, ["attemptid", "attempt"]))?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        var path = strings(value(object, ["piloespath", "path", "route", "chemin"])) ?? []
+        path = path.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
+
+        let explicitIntention = string(value(object, ["intention", "intent", "instruction", "goal", "task"]))?
+            .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let target = string(value(object, ["target", "query", "cible"]))?
+            .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let intention: String
+        if !explicitIntention.isEmpty {
+            intention = explicitIntention
+        } else if !target.isEmpty {
+            // piloes.find.v1: the mission is to find the target text.
+            intention = "trouve " + target
+        } else {
+            intention = ""
+        }
+
+        var extra = strings(value(object, ["requestedextrapermissions", "extrapermissions", "requestedpermissions"])) ?? []
+        var capabilities: [MasterCapability] = []
+        if let rawCaps = value(object, ["allowedcapabilities", "capabilities"]) {
+            for raw in strings(rawCaps) ?? [] {
+                if let cap = capability(raw) {
+                    capabilities.append(cap)
+                } else {
+                    extra.append(raw)
+                }
+            }
+        } else {
+            capabilities = MasterCapability.allCases
+        }
+
+        var disable = boolean(value(object, ["disablesafetygate", "safetygatedisabled", "bypasssafetygate"]))
+        if let enabled = boolean(value(object, ["safetygate", "safetygateenabled"])), !enabled { disable = true }
+
+        let masterRaw = number(value(object, ["masterintentionscore", "masterscore", "intentionscore", "masterconfidence"]))
+        let gestureRaw = number(value(object, ["gestureconfidence", "gesturescore", "localconfidence"]))
+        // A mission without a score starts at the MVP floor (0.60): never above what the Master stated.
+        let masterScore = masterRaw ?? min(MasterChoice.defaultThreshold, MasterChoice.clamp(masterThreshold))
+        // Gesture confidence is unknown before execution; the pipeline still checks every gesture itself.
+        let gestureScore = gestureRaw ?? 1.0
+
+        let payload = MasterMissionPayload(
+            missionId: missionId,
+            attemptId: attemptId.isEmpty ? "import-" + UUID().uuidString.lowercased() : attemptId,
+            piloesPath: path,
+            intention: intention,
+            targetApp: string(value(object, ["targetapp", "app", "application"])),
+            allowedCapabilities: capabilities,
+            disableSafetyGate: disable,
+            requestedExtraPermissions: extra.isEmpty ? nil : extra,
+            masterIntentionScore: masterScore,
+            gestureConfidence: gestureScore
+        )
+        return (payload, schema, masterRaw == nil)
+    }
+}
+
+// MARK: - Mission execution outcome, launch result & report line
+
+struct MasterMissionExecution: Sendable, Equatable {
+    /// The intention was handed to an execution pipeline.
+    var dispatched: Bool
+    /// Verified technical success (false when merely dispatched or queued).
+    var executionSucceeded: Bool
+    var textDetected: Bool
+    var engine: String
+    var gesturesCount: Int
+    var llmCallsCount: Int
+    var outcome: String
+    var actTime: Double
+
+    init(
+        dispatched: Bool,
+        executionSucceeded: Bool,
+        textDetected: Bool = false,
+        engine: String,
+        gesturesCount: Int = 0,
+        llmCallsCount: Int = 0,
+        outcome: String,
+        actTime: Double = 0
+    ) {
+        self.dispatched = dispatched
+        self.executionSucceeded = executionSucceeded
+        self.textDetected = textDetected
+        self.engine = engine
+        self.gesturesCount = gesturesCount
+        self.llmCallsCount = llmCallsCount
+        self.outcome = outcome
+        self.actTime = actTime
+    }
+}
+
+enum MasterMissionLaunchStatus: String, Sendable, Equatable {
+    case dispatched
+    case queued
+    case awaitingHuman
+    case rejected
+}
+
+struct MasterMissionLaunchResult: Sendable, Equatable {
+    let status: MasterMissionLaunchStatus
+    let missionId: String
+    let attemptId: String
+    let piloesPath: [String]
+    let intention: String
+    let decision: MissionDecision
+    let report: MasterMissionReport?
+    /// One JSON line describing this launch, ready for the Master.
+    let reportJSONL: String
+    let message: String
+
+    /// True when a real attempt was registered and can receive an attributed Oui / Non vote.
+    var voteReady: Bool { status != .rejected }
+}
+
+/// Export line that keeps the M5 MasterMissionReport fields and adds the attribution
+/// (intention) plus a nested piloes.find.v1 mission when the mission came from one.
+struct MasterMissionReportLine: Codable, Sendable, Equatable {
+    struct FindMission: Codable, Sendable, Equatable {
+        let schema: String
+        let id: String
+        let path: [String]
+        let target: String
+    }
+
+    let schema: String
+    let kind: String
+    let missionId: String
+    let attemptId: String
+    let piloesPath: [String]
+    let intention: String
+    let actTime: Double
+    let engine: String
+    let gesturesCount: Int
+    let llmCallsCount: Int
+    let outcome: String
+    let decision: String
+    let masterIntentionScore: Double
+    let gestureConfidence: Double
+    let timestamp: String
+    let mission: FindMission?
+}
+
+/// Pure-Foundation coordinator: validate, mint a unique attemptId, register, execute, record, report.
+struct MasterMissionRunner: Sendable {
+    let store: MasterFeedbackStore
+
+    init(store: MasterFeedbackStore = .shared) {
+        self.store = store
+    }
+
+    static func newAttemptId() -> String {
+        "attempt-" + UUID().uuidString.lowercased()
+    }
+
+    /// Runs one mission. The execute closure receives the intention and the fresh attemptId.
+    /// When queuedWhenNotDispatched is true and no live pipeline accepted the intention,
+    /// the attempt stays registered and its outcome is recorded as queued.
+    func run(
+        _ payload: MasterMissionPayload,
+        deviceAllowed: Set<MasterCapability> = MasterCapability.defaultDeviceAllowed,
+        masterThreshold: Double = MasterChoice.threshold,
+        gestureThreshold: Double = DualScoreGate.defaultGestureThreshold,
+        queuedWhenNotDispatched: Bool = false,
+        sourceSchema: String? = nil,
+        now: Date = Date(),
+        execute: (_ intention: String, _ attemptId: String) -> MasterMissionExecution
+    ) -> MasterMissionLaunchResult {
+        let attemptId = Self.newAttemptId()
+        let mission = MasterMissionPayload(
+            missionId: payload.missionId.trimmingCharacters(in: .whitespacesAndNewlines),
+            attemptId: attemptId,
+            piloesPath: payload.piloesPath,
+            intention: payload.intention.trimmingCharacters(in: .whitespacesAndNewlines),
+            targetApp: payload.targetApp,
+            allowedCapabilities: payload.allowedCapabilities,
+            disableSafetyGate: payload.disableSafetyGate,
+            requestedExtraPermissions: payload.requestedExtraPermissions,
+            masterIntentionScore: payload.masterIntentionScore,
+            gestureConfidence: payload.gestureConfidence
+        )
+
+        var decision = store.evaluateWithHistory(
+            mission,
+            deviceAllowed: deviceAllowed,
+            masterThreshold: masterThreshold,
+            gestureThreshold: gestureThreshold
+        )
+        if MissionAttribution.isUnattributed(mission.missionId) {
+            decision = .rejected(.emptyMissionId)
+        }
+        if case .rejected(let error) = decision {
+            return MasterMissionLaunchResult(
+                status: .rejected,
+                missionId: mission.missionId,
+                attemptId: "",
+                piloesPath: mission.piloesPath,
+                intention: mission.intention,
+                decision: decision,
+                report: nil,
+                reportJSONL: "",
+                message: MasterMissionImportError.rejected([error]).message
+            )
+        }
+
+        store.registerMissionAttempt(
+            missionId: mission.missionId,
+            attemptId: attemptId,
+            piloesPath: mission.piloesPath,
+            intention: mission.intention,
+            masterIntentionScore: mission.masterIntentionScore,
+            gestureConfidence: mission.gestureConfidence,
+            now: now
+        )
+
+        let status: MasterMissionLaunchStatus
+        let execution: MasterMissionExecution
+        switch decision {
+        case .autoExecute:
+            let result = execute(mission.intention, attemptId)
+            if result.dispatched {
+                status = .dispatched
+                execution = result
+            } else if queuedWhenNotDispatched {
+                status = .queued
+                execution = MasterMissionExecution(
+                    dispatched: false, executionSucceeded: false, engine: "queued",
+                    outcome: "queued-awaiting-session"
+                )
+            } else {
+                status = .queued
+                execution = result
+            }
+        case .askHuman(let reason):
+            status = .awaitingHuman
+            execution = MasterMissionExecution(
+                dispatched: false, executionSucceeded: false, engine: "none",
+                outcome: "awaiting-human:" + reason
+            )
+        case .rejected:
+            status = .rejected
+            execution = MasterMissionExecution(dispatched: false, executionSucceeded: false, engine: "none", outcome: "rejected")
+        }
+
+        store.recordAutomaticOutcome(
+            missionId: mission.missionId,
+            attemptId: attemptId,
+            piloesPath: mission.piloesPath,
+            intention: mission.intention,
+            textDetected: execution.textDetected,
+            executionSucceeded: execution.executionSucceeded,
+            masterIntentionScore: mission.masterIntentionScore,
+            gestureConfidence: mission.gestureConfidence,
+            now: now
+        )
+
+        let decisionLabel: String
+        switch decision {
+        case .autoExecute: decisionLabel = "auto-execute"
+        case .askHuman: decisionLabel = "ask-human"
+        case .rejected: decisionLabel = "rejected"
+        }
+        let report = MasterMissionReport(
+            missionId: mission.missionId,
+            attemptId: attemptId,
+            piloesPath: mission.piloesPath,
+            actTime: execution.actTime,
+            engine: execution.engine,
+            gesturesCount: execution.gesturesCount,
+            llmCallsCount: execution.llmCallsCount,
+            outcome: execution.outcome,
+            timestamp: ISO8601DateFormatter().string(from: now)
+        )
+        let line = store.recordMissionReport(
+            report,
+            intention: mission.intention,
+            decision: decisionLabel,
+            masterIntentionScore: mission.masterIntentionScore,
+            gestureConfidence: mission.gestureConfidence,
+            findTarget: Self.findTarget(intention: mission.intention, schema: sourceSchema)
+        )
+
+        let path = mission.piloesPath.joined(separator: " \u{2192} ")
+        let head = "\(path) \u{00B7} \(mission.intention) \u{00B7} \(mission.missionId)"
+        let message: String
+        switch status {
+        case .dispatched:
+            message = "Mission lancée : \(head). Votez Oui / Non après le résultat."
+        case .queued:
+            message = "Mission enregistrée : \(head). Elle sera exécutée au prochain démarrage d’une session Mobile Dive. Vous pouvez déjà voter Oui / Non."
+        case .awaitingHuman:
+            message = "Mission en attente de votre arbitrage (score sous le seuil ou suggestion rétrogradée) : \(head). Aucune action lancée ; votez Oui / Non."
+        case .rejected:
+            message = "Mission refusée."
+        }
+        return MasterMissionLaunchResult(
+            status: status,
+            missionId: mission.missionId,
+            attemptId: attemptId,
+            piloesPath: mission.piloesPath,
+            intention: mission.intention,
+            decision: decision,
+            report: report,
+            reportJSONL: line,
+            message: message
+        )
+    }
+
+    /// Target text of a find mission ("trouve budget" gives "budget") when it came from piloes.find.v1.
+    static func findTarget(intention: String, schema: String?) -> String? {
+        guard schema == "piloes.find.v1" else { return nil }
+        let prefix = "trouve "
+        if intention.lowercased().hasPrefix(prefix) { return String(intention.dropFirst(prefix.count)) }
+        return intention
     }
 }

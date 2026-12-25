@@ -567,5 +567,244 @@ check(voteStore.latestPendingAttempt()?.missionId == "m-clear", "New outcome bec
 _ = voteStore.clearWithBackup()
 check(voteStore.latestPendingAttempt() == nil, "Clear removes the pending attempt")
 
+
+// MARK: M5 Master JSON mission import, execution & report export
+
+func importOK(_ text: String) -> [ImportedMasterMission] {
+    switch MasterMissionImporter.parse(text: text) {
+    case .success(let missions): return missions
+    case .failure(let error):
+        print("import failed: \(error)")
+        return []
+    }
+}
+
+let nativeSingle = """
+{"missionId":"m-native-1","attemptId":"a-native-1","piloesPath":["PILOES","SEMES FAMILY HOME","Budget"],"intention":"Ouvrir le suivi mensuel","targetApp":"Numbers","allowedCapabilities":["openApp","tap"],"masterIntentionScore":0.72,"gestureConfidence":0.81}
+"""
+let nativeImported = importOK(nativeSingle)
+check(nativeImported.count == 1, "Single native M5 mission JSON imports")
+check(nativeImported.first?.payload.missionId == "m-native-1", "Native missionId preserved")
+check(nativeImported.first?.payload.intention == "Ouvrir le suivi mensuel", "Native intention preserved")
+check(nativeImported.first?.payload.piloesPath == ["PILOES", "SEMES FAMILY HOME", "Budget"], "Native piloesPath preserved")
+check(nativeImported.first?.payload.allowedCapabilities == [.openApp, .tap], "Native capabilities preserved")
+check(nativeImported.first?.decision == .autoExecute, "Native 0.72 mission auto-executes at MVP 0.60")
+check(nativeImported.first?.assumedMasterScore == false, "Native score is not assumed")
+
+let wrappedOne = importOK("{\"mission\": \(nativeSingle)}")
+check(wrappedOne.count == 1 && wrappedOne.first?.payload.missionId == "m-native-1", "Wrapper { mission: ... } imports")
+
+let wrappedMany = importOK("""
+{"missions":[
+  {"missionId":"m-list-1","piloesPath":["PILOES","Budget"],"intention":"trouve budget","masterIntentionScore":0.66,"gestureConfidence":0.7},
+  {"mission_id":"m-list-2","piloes_path":["PILOES","Notes"],"intention":"ouvrir notes","master_intention_score":0.8,"gesture_confidence":0.9}
+]}
+""")
+check(wrappedMany.count == 2, "Wrapper { missions: [...] } imports both missions")
+check(wrappedMany.map(\.payload.missionId) == ["m-list-1", "m-list-2"], "Mission list keeps order and snake_case ids")
+
+let arrayRoot = importOK("[\(nativeSingle)]")
+check(arrayRoot.count == 1 && arrayRoot.first?.payload.missionId == "m-native-1", "Top-level mission array imports")
+
+let find36 = """
+{"schema":"piloes.find.v1","id":"3f2a9c1e-7b4d-4e8a-9c6f-1a2b3c4d5e6f","path":["PILOES","SEMES FAMILY HOME","Budget","Sorties"],"target":"budget"}
+"""
+let findImported = importOK(find36)
+check(findImported.count == 1, "PILOES-Missions-36 piloes.find.v1 export imports")
+check(findImported.first?.payload.missionId == "3f2a9c1e-7b4d-4e8a-9c6f-1a2b3c4d5e6f", "find.v1 id becomes missionId")
+check(findImported.first?.payload.intention == "trouve budget", "find.v1 target becomes intention « trouve budget »")
+check(findImported.first?.payload.piloesPath == ["PILOES", "SEMES FAMILY HOME", "Budget", "Sorties"], "find.v1 path becomes piloesPath")
+check(findImported.first?.sourceSchema == "piloes.find.v1", "find.v1 schema remembered")
+check(findImported.first?.assumedMasterScore == true, "find.v1 without score assumes MVP floor")
+check(findImported.first?.payload.masterIntentionScore == 0.60, "Assumed Master score is the MVP floor 0.60")
+check(findImported.first?.decision == .autoExecute, "find.v1 mission is eligible at MVP 0.60")
+check(!(findImported.first?.payload.attemptId.isEmpty ?? true), "Missing attemptId gets a provisional id at import")
+
+let snake = importOK("""
+{"mission_id":"m-snake-1","attempt_id":"a-snake-1","piloes_path":"PILOES / SEMES FAMILY HOME / Budget","intention":"trouve budget","target_app":"Safari","allowed_capabilities":["tap","read_screen"],"master_intention_score":0.64,"gesture_confidence":0.7,"disable_safety_gate":false,"requested_extra_permissions":[]}
+""")
+check(snake.count == 1 && snake.first?.payload.missionId == "m-snake-1", "snake_case M5 keys import")
+check(snake.first?.payload.piloesPath == ["PILOES", "SEMES FAMILY HOME", "Budget"], "snake_case path string split on /")
+check(snake.first?.payload.allowedCapabilities == [.tap, .readScreen], "snake_case capability names map to M5 capabilities")
+check(snake.first?.payload.targetApp == "Safari", "snake_case target_app preserved")
+
+let camelWrappedFind = importOK("{\"mission\": \(find36)}")
+check(camelWrappedFind.first?.payload.intention == "trouve budget", "Wrapped find.v1 mission imports")
+
+let receiptWrapper = importOK("""
+{"schema":"piloes.find.result.v1","mission":{"schema":"piloes.find.v1","id":"3f2a9c1e-7b4d-4e8a-9c6f-1a2b3c4d5e6f","path":["PILOES","Budget"],"target":"budget"},"seen":true}
+""")
+check(receiptWrapper.count == 1 && receiptWrapper.first?.payload.missionId == "3f2a9c1e-7b4d-4e8a-9c6f-1a2b3c4d5e6f", "Result wrapper carrying a mission imports the mission")
+
+let bom = Data([0xEF, 0xBB, 0xBF]) + Data(find36.utf8)
+if case .success(let missions) = MasterMissionImporter.parse(data: bom) {
+    check(missions.count == 1, "UTF-8 BOM accepted")
+} else {
+    check(false, "UTF-8 BOM accepted")
+}
+
+let jsonlMissions = importOK(nativeSingle.trimmingCharacters(in: .whitespacesAndNewlines) + "\n" + find36.trimmingCharacters(in: .whitespacesAndNewlines))
+check(jsonlMissions.count == 2, "JSONL with one mission per line imports")
+
+if case .failure(.malformedJSON) = MasterMissionImporter.parse(text: "{not json") {
+    check(true, "Malformed JSON rejected")
+} else {
+    check(false, "Malformed JSON must be rejected")
+}
+if case .failure(.empty) = MasterMissionImporter.parse(text: "   ") {
+    check(true, "Empty import rejected")
+} else {
+    check(false, "Empty import must be rejected")
+}
+if case .failure(.noMissionFound) = MasterMissionImporter.parse(text: "{\"missions\": []}") {
+    check(true, "Empty missions wrapper rejected")
+} else {
+    check(false, "Empty missions wrapper must be rejected")
+}
+if case .failure(.rejected(let errors)) = MasterMissionImporter.parse(text: "{\"missionId\":\"m-bad-1\",\"piloesPath\":[\"PILOES\"],\"intention\":\"x\",\"allowedCapabilities\":[\"tap\"],\"masterIntentionScore\":0.9,\"gestureConfidence\":0.9,\"disableSafetyGate\":true}") {
+    check(errors.contains(.safetyGateBypassAttempted), "Imported disableSafetyGate true rejected")
+} else {
+    check(false, "Imported disableSafetyGate true must be rejected")
+}
+if case .failure(.rejected(let errors)) = MasterMissionImporter.parse(text: "{\"mission_id\":\"m-bad-2\",\"piloes_path\":[\"PILOES\"],\"intention\":\"x\",\"master_intention_score\":0.9,\"gesture_confidence\":0.9,\"requested_extra_permissions\":[\"camera\"]}") {
+    check(errors.contains(.permissionEscalationAttempted(["camera"])), "Imported requested_extra_permissions rejected")
+} else {
+    check(false, "Imported extra permissions must be rejected")
+}
+if case .failure(.rejected) = MasterMissionImporter.parse(text: "{\"missionId\":\"m-bad-3\",\"piloesPath\":[\"PILOES\"],\"intention\":\"x\",\"allowedCapabilities\":[\"tap\",\"adminRoot\"],\"masterIntentionScore\":0.9,\"gestureConfidence\":0.9}") {
+    check(true, "Unknown capability rejected as escalation")
+} else {
+    check(false, "Unknown capability must be rejected")
+}
+if case .failure(.rejected) = MasterMissionImporter.parse(text: nativeSingle, deviceAllowed: [.scroll]) {
+    check(true, "Capability outside deviceAllowed rejected")
+} else {
+    check(false, "Capability outside deviceAllowed must be rejected")
+}
+if case .failure(.rejected(let errors)) = MasterMissionImporter.parse(text: "{\"missionId\":\"quick-123\",\"piloesPath\":[\"PILOES\"],\"intention\":\"x\",\"masterIntentionScore\":0.9,\"gestureConfidence\":0.9}") {
+    check(errors.contains(.emptyMissionId), "Generic quick- missionId rejected at import")
+} else {
+    check(false, "Generic missionId must be rejected at import")
+}
+if case .failure(.rejected(let errors)) = MasterMissionImporter.parse(text: "{\"schema\":\"piloes.find.v1\",\"id\":\"3f2a9c1e-7b4d-4e8a-9c6f-1a2b3c4d5e6f\",\"path\":[],\"target\":\"budget\"}") {
+    check(errors.contains(.emptyPiloesPath), "Empty PILOES path rejected")
+} else {
+    check(false, "Empty PILOES path must be rejected")
+}
+if case .failure(.rejected) = MasterMissionImporter.parse(text: "{\"missions\":[\(nativeSingle), {\"missionId\":\"m-bad-4\",\"piloesPath\":[\"PILOES\"],\"intention\":\"x\",\"disable_safety_gate\":true,\"masterIntentionScore\":0.9,\"gestureConfidence\":0.9}]}") {
+    check(true, "One escalating mission rejects the whole list")
+} else {
+    check(false, "Escalating mission inside a list must reject the import")
+}
+if case .failure(.rejected(let errors)) = MasterMissionImporter.parse(text: "{\"missionId\":\"m-bad-5\",\"piloesPath\":[\"PILOES\"],\"intention\":\"x\",\"masterIntentionScore\":1.4,\"gestureConfidence\":0.9}") {
+    check(errors.contains(.scoreOutOfRange), "Score above 1 rejected")
+} else {
+    check(false, "Score above 1 must be rejected")
+}
+
+let lowScore = importOK("{\"missionId\":\"m-low-1\",\"piloesPath\":[\"PILOES\"],\"intention\":\"trouve budget\",\"masterIntentionScore\":0.45,\"gestureConfidence\":0.99}")
+if case .askHuman = lowScore.first?.decision {
+    check(true, "Imported mission below 0.60 loads but asks the human")
+} else {
+    check(false, "Imported mission below 0.60 must ask the human")
+}
+
+// End-to-end runner
+let runFile = tmp.appendingPathComponent("master_feedback_run.jsonl")
+let runStore = MasterFeedbackStore(fileURL: runFile)
+let runner = MasterMissionRunner(store: runStore)
+nonisolated(unsafe) var executedIntentions: [String] = []
+nonisolated(unsafe) var executedAttempts: [String] = []
+guard let findMission = findImported.first else { fatalError("find mission missing") }
+let launch = runner.run(findMission.payload, sourceSchema: findMission.sourceSchema) { intention, attemptId in
+    executedIntentions.append(intention)
+    executedAttempts.append(attemptId)
+    return MasterMissionExecution(dispatched: true, executionSucceeded: true, textDetected: true, engine: "mock-linux", gesturesCount: 1, llmCallsCount: 0, outcome: "success", actTime: 1.2)
+}
+check(launch.status == .dispatched, "Runner dispatches a 0.60+ mission")
+check(launch.attemptId.hasPrefix("attempt-") && !MissionAttribution.isUnattributed(launch.attemptId), "Runner mints a real unique attemptId")
+check(launch.attemptId != findMission.payload.attemptId, "Runner attemptId differs from the imported provisional id")
+check(executedIntentions == ["trouve budget"], "Runner executes the mission intention once")
+check(executedAttempts == [launch.attemptId], "Executor receives the fresh attemptId")
+if let pending = runStore.latestPendingAttempt() {
+    check(pending.missionId == findMission.payload.missionId, "Pending vote bound to imported missionId")
+    check(pending.attemptId == launch.attemptId, "Pending vote bound to fresh attemptId")
+    check(pending.piloesPath == findMission.payload.piloesPath, "Pending vote bound to exact piloesPath")
+    check(pending.intention == "trouve budget", "Pending vote bound to exact intention")
+} else {
+    check(false, "Launched mission must be awaiting a Oui / Non vote")
+}
+check(launch.report?.attemptId == launch.attemptId && launch.report?.outcome == "success", "Runner returns the mission report")
+check(launch.reportJSONL.contains("\"kind\":\"mission-report\"") && launch.reportJSONL.contains("\"schema\":\"piloes.find.v1\""), "Report line carries nested piloes.find.v1 mission")
+
+if case .recorded(let voted) = runStore.recordHumanVoteForLatestAttempt(confirmed: true) {
+    check(voted.missionId == launch.missionId && voted.attemptId == launch.attemptId, "Oui vote attributed to the launched attempt")
+} else {
+    check(false, "Oui vote must be attributed to the launched attempt")
+}
+check(runStore.recordHumanVoteForLatestAttempt(confirmed: false) == .noPendingAttempt, "Second vote finds nothing pending (one vote per attempt)")
+check(runStore.stats().humanYesCount == 1 && runStore.stats().humanNoCount == 0, "Exactly one human vote recorded")
+
+let exported = runStore.exportReportJSONL()
+let exportLines = exported.split(whereSeparator: \.isNewline).map(String.init)
+check(exportLines.count == 3, "Export has automatic outcome + human vote + mission report (got \(exportLines.count))")
+var decodedEvents = 0
+var decodedReports = 0
+for line in exportLines {
+    guard let data = line.data(using: .utf8) else { continue }
+    if (try? JSONDecoder().decode(MasterFeedbackEvent.self, from: data)) != nil { decodedEvents += 1 }
+    else if (try? JSONDecoder().decode(MasterMissionReportLine.self, from: data)) != nil { decodedReports += 1 }
+}
+check(decodedEvents == 2 && decodedReports == 1, "Every exported line is valid JSON (2 feedback events, 1 report)")
+check(exported.contains("\"userConfirmedIntention\":true"), "Export includes the human Oui vote")
+check(exported.contains("\"executionSucceeded\":true"), "Export includes the automatic outcome")
+check(exported.contains(launch.attemptId), "Export lines carry the real attemptId")
+
+let reloadedRun = MasterFeedbackStore(fileURL: runFile)
+check(reloadedRun.exportReportJSONL().split(whereSeparator: \.isNewline).count == 3, "Export survives reload from disk")
+check(reloadedRun.latestPendingAttempt() == nil, "Voted attempt stays voted after reload")
+
+let second = runner.run(findMission.payload, sourceSchema: findMission.sourceSchema) { _, _ in
+    MasterMissionExecution(dispatched: true, executionSucceeded: false, engine: "mock-linux", outcome: "dispatched")
+}
+check(second.attemptId != launch.attemptId, "Each launch gets its own attemptId")
+check(runStore.latestPendingAttempt()?.attemptId == second.attemptId, "Latest launch becomes the pending vote")
+
+// Below threshold: registered for arbitration, not executed.
+nonisolated(unsafe) var lowExecuted = false
+guard let lowMission = lowScore.first else { fatalError("low mission missing") }
+let lowLaunch = runner.run(lowMission.payload) { _, _ in
+    lowExecuted = true
+    return MasterMissionExecution(dispatched: true, executionSucceeded: true, engine: "mock-linux", outcome: "success")
+}
+check(lowLaunch.status == .awaitingHuman && !lowExecuted, "Mission below 0.60 is not executed automatically")
+check(runStore.latestPendingAttempt()?.attemptId == lowLaunch.attemptId, "Mission awaiting human still binds Oui / Non")
+
+// Escalation never registers or executes.
+nonisolated(unsafe) var badExecuted = false
+let escalating = MasterMissionPayload(
+    missionId: "m-escalate", attemptId: "a", piloesPath: ["PILOES"], intention: "x", targetApp: nil,
+    allowedCapabilities: [.tap], disableSafetyGate: true, masterIntentionScore: 0.9, gestureConfidence: 0.9
+)
+let badLaunch = runner.run(escalating) { _, _ in
+    badExecuted = true
+    return MasterMissionExecution(dispatched: true, executionSucceeded: true, engine: "mock-linux", outcome: "success")
+}
+check(badLaunch.status == .rejected && !badExecuted, "SafetyGate bypass mission rejected and never executed")
+check(runStore.latestPendingAttempt()?.attemptId == lowLaunch.attemptId, "Rejected mission never becomes the pending vote")
+
+let genericLaunch = runner.run(MasterMissionImporter.quickMission(intention: "trouve budget")) { _, _ in
+    MasterMissionExecution(dispatched: true, executionSucceeded: true, engine: "mock-linux", outcome: "success")
+}
+check(genericLaunch.status == .dispatched && genericLaunch.missionId.hasPrefix("mission-"), "Typed quick mission launches with a real missionId")
+
+// Queued when no live session: attempt registered, outcome queued.
+let queuedLaunch = runner.run(nativeImported[0].payload, queuedWhenNotDispatched: true) { _, _ in
+    MasterMissionExecution(dispatched: false, executionSucceeded: false, engine: "none", outcome: "not-dispatched")
+}
+check(queuedLaunch.status == .queued && queuedLaunch.voteReady, "Mission without live session is queued and vote-ready")
+check(runStore.latestPendingAttempt()?.attemptId == queuedLaunch.attemptId, "Queued mission binds Oui / Non immediately")
+check(queuedLaunch.report?.outcome == "queued-awaiting-session", "Queued mission report says queued")
+
 print("M5 logic tests: \(passed) passed, \(failed) failed")
 if failed > 0 { exit(1) }
