@@ -4,7 +4,7 @@ import PackageDescription
 // The better voice, kept apart so the app builds and tests without it.
 let package = Package(
     name: "DiveVoice",
-    platforms: [.iOS("26.5"), .macOS("15.0")],
+    platforms: [.iOS("27.0"), .macOS("15.0")],
     products: [.library(name: "DiveVoice", targets: ["DiveVoice"])],
     dependencies: [
         // Without its number reader, which brings a second Rust runtime.

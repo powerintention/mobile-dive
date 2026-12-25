@@ -1,7 +1,7 @@
 name: MobileDive
 options:
   deploymentTarget:
-    iOS: '26.5'
+    iOS: '27.0'
 packages:
   DiveVoice:
     path: Voice

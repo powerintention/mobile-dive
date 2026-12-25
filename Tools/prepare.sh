@@ -38,6 +38,6 @@ if [[ "${FLIGHT_FETCH_LOCKED:-0}" == 1 ]]; then
     # that `cargo fetch --target aarch64-apple-ios` skips on Intel macOS.
     cargo fetch --locked
 fi
-IPHONEOS_DEPLOYMENT_TARGET=26.5 CARGO_TARGET_DIR="$d/runtime" cargo build --locked --offline --release --target aarch64-apple-ios >"$d/flight-core.log" 2>&1 || { tail -22 "$d/flight-core.log";exit 1; }
+IPHONEOS_DEPLOYMENT_TARGET=27.0 CARGO_TARGET_DIR="$d/runtime" cargo build --locked --offline --release --target aarch64-apple-ios >"$d/flight-core.log" 2>&1 || { tail -22 "$d/flight-core.log";exit 1; }
 cp "$d/runtime/aarch64-apple-ios/release/libroamrun_device.a" "$src/"
 cd "$src"; xcodegen generate >/dev/null
