@@ -7,6 +7,8 @@ struct RouterPage: View {
     /// Says what was wrong with the key, or nothing once it is saved.
     let paste: (String) async -> String?
     let close: () -> Void
+    /// Use Mobile Dive with local dictation and no key for now.
+    var skip: (() -> Void)? = nil
     @State private var trouble: String?
     @State private var checking = false
 
@@ -31,13 +33,17 @@ struct RouterPage: View {
                 Button("Connect OpenRouter", action: connect).buttonStyle(FlightButton()).accessibilityIdentifier("router.connect")
                 Button(checking ? "Checking…" : "Paste a key instead", action: add).buttonStyle(FlightTextButton()).disabled(checking)
                     .accessibilityIdentifier("router.paste")
+                if let skip, EarsChoice.isLocal {
+                    Button("Continue without a key · local voice", action: skip).buttonStyle(FlightTextButton())
+                        .accessibilityIdentifier("router.skip")
+                }
             }
             .frame(maxWidth: 370).frame(maxWidth: .infinity).padding(.horizontal, 22).padding(.top, 8).padding(.bottom, 6)
         }
     }
     private func add() {
-        guard let key = UIPasteboard.general.string?.trimmingCharacters(in: .whitespacesAndNewlines), key.hasPrefix("sk-or-") else {
-            trouble = "Copy a key from openrouter.ai first. It starts with sk-or-."
+        guard let key = UIPasteboard.general.string?.trimmingCharacters(in: .whitespacesAndNewlines), RouterVault.plausible(key) else {
+            trouble = "Copy your OpenRouter key first. / Copiez d’abord votre clé OpenRouter."
             return
         }
         checking = true

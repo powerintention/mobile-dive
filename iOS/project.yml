@@ -57,6 +57,7 @@ targets:
         NSLocalNetworkUsageDescription: Pair this device for on-device control while you share your screen with Mobile Dive.
         NSCameraUsageDescription: "The WebRTC library supports camera video. Mobile Dive shares only your screen and microphone during a session and does not request camera access."
         NSMicrophoneUsageDescription: Your voice and the shared screen are used during your Mobile Dive session.
+        NSSpeechRecognitionUsageDescription: "Votre voix est transcrite sur cet appareil pour comprendre vos demandes, sans frais. / Your voice is transcribed on this device to understand your requests, at no cost."
         UIBackgroundModes: [audio, screen-capture]
         NSBonjourServices: ["_remotepairing-pairable-host._tcp", "_remotepairing._tcp"]
         BGTaskSchedulerPermittedIdentifiers: ["$(PRODUCT_BUNDLE_IDENTIFIER).pairing.*"]
@@ -64,6 +65,7 @@ targets:
       - package: DiveVoice
       - sdk: SystemConfiguration.framework
       - sdk: Security.framework
+      - sdk: Speech.framework
       - framework: WebRTC.xcframework
         embed: true
         codeSign: true

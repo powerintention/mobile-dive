@@ -30,7 +30,7 @@ import Foundation
 
     private var key = ""
     private var capture: PhoneCapture?
-    private var ears: RouterEars?
+    private var ears: (any Ears)?
     private var active = false
     private var now: Double { LinkBox.clock }
     var alive: Bool { active && valid?() == true }
@@ -69,14 +69,15 @@ import Foundation
     // MARK: Line
 
     func connect(account: GlideAccount, capture: PhoneCapture, earlier: String?) async throws {
-        guard let key = RouterVault.read() else { throw GlideError.account("Connect OpenRouter first.") }
+        let local = EarsChoice.isLocal
+        guard let key = RouterVault.read() ?? (local ? "" : nil) else { throw GlideError.account("Connect OpenRouter first.") }
         self.key = key
         self.capture = capture
         history.removeAll { $0["role"] as? String == "system" }
         var greeted = false, failures = 0
         // Only listening needs a lasting line. If it drops, the work goes on.
         while true {
-            let ears = RouterEars(key: key, model: setup.ears)
+            let ears: any Ears = local ? LocalEars() : RouterEars(key: key, model: setup.ears)
             self.ears = ears
             do {
                 try await ears.open()
@@ -106,7 +107,10 @@ import Foundation
                 errors += 1
                 if let fault = error as? FlightFault {
                     if !greeted || failures > 4 { mayRejoin = ears.mayRetry; throw fault }
-                } else if !greeted, failures > 1 { throw FlightFault.service("Couldn’t reach OpenRouter.", by: "OpenRouter") }
+                } else if !greeted, failures > 1 {
+                    throw local ? FlightFault.service("La dictée locale n’a pas pu démarrer. / Local dictation couldn’t start.", by: "Mobile Dive")
+                        : FlightFault.service("Couldn’t reach OpenRouter.", by: "OpenRouter")
+                }
                 onTrouble?("ears \(failures)")
                 try await Task.sleep(for: .milliseconds(200 * failures * failures))
             }

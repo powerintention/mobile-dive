@@ -30,6 +30,7 @@ struct SettingsPage: View {
     let go: (SettingsStep) -> Void
     let signOut: () -> Void
     let close: () -> Void
+    var voiceChanged: () -> Void = {}
     @Environment(\.scenePhase) private var scene
     @State private var microphone = AVAudioApplication.shared.recordPermission
     @State private var alerts: UNAuthorizationStatus?
@@ -61,7 +62,7 @@ struct SettingsPage: View {
                     good: alerts == .authorized ? true : unknown ? nil : false, leaves: true, id: "notifications",
                     action: AppSettings.notifications)
             }
-            SettingsVoice()
+            SettingsVoice(changed: voiceChanged)
             FlightSection {
                 KeyboardChoice()
                 DisclosureGroup { Text(ActionButton.steps) } label: {
@@ -219,15 +220,34 @@ private struct KeyboardChoice: View {
 }
 
 private struct SettingsVoice: View {
+    var changed: () -> Void = {}
     @AppStorage(SpeechChoice.speaks) private var speaks = false
     @AppStorage(SpeechChoice.listens) private var listens = true
+    @AppStorage(VoiceLanguage.slot) private var language = VoiceLanguage.french.rawValue
+    @AppStorage(EarsChoice.slot) private var ears = EarsChoice.local.rawValue
     var body: some View {
-        FlightSection(title: "Voice") {
+        FlightSection(title: "Voice", footer: ears == EarsChoice.local.rawValue
+            ? LocalizedStringKey("Local dictation is free and stays on this device. " + (EarsState.note ?? ""))
+            : "OpenRouter sends your voice to ElevenLabs, which is paid from your OpenRouter credit.") {
+            FlightRow(title: "Language · Langue · Idioma", note: "Dictation, spoken replies and answers", icon: "globe", hue: .sky) {
+                Picker("Language", selection: $language) {
+                    ForEach(VoiceLanguage.allCases) { option in Text(option.name).tag(option.rawValue) }
+                }
+                .pickerStyle(.menu).labelsHidden().accessibilityIdentifier("flight.language")
+            }
+            FlightRow(title: "Hears you", note: "Speech to text", icon: "ear.fill", hue: .rose) {
+                Picker("Hears you", selection: $ears) {
+                    ForEach(EarsChoice.allCases) { option in Text(option.name).tag(option.rawValue) }
+                }
+                .pickerStyle(.menu).labelsHidden().accessibilityIdentifier("flight.ears")
+            }
             SpeakSwitch()
             if speaks {
                 Switch(title: "Listen while speaking", note: "Talk over the answers any time", icon: "ear.fill", hue: .rose, on: $listens)
             }
         }
+        .onChange(of: ears) { _, _ in changed() }
+        .onChange(of: language) { _, _ in changed() }
     }
 }
 

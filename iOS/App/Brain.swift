@@ -8,7 +8,8 @@ enum Brain: String, CaseIterable, Sendable {
     case skydive, mix
     private static let slot = "brain"
     static var chosen: Self {
-        get { UserDefaults.standard.string(forKey: slot).flatMap(Self.init) ?? .skydive }
+        // Local dictation is the default, and it belongs to Mobile Dive's own mix.
+        get { UserDefaults.standard.string(forKey: slot).flatMap(Self.init) ?? .mix }
         set { UserDefaults.standard.set(newValue.rawValue, forKey: slot) }
     }
     var routed: Bool { self == .mix }

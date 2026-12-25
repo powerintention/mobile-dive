@@ -88,7 +88,8 @@ import AVFAudio
     private var app:UIApplication {UIApplication.shared}
     /// Who runs the phone. Changed between calls only.
     @Published private(set) var brain=Brain.chosen
-    private var connected:Bool {brain.routed ? RouterVault.saved : account.signedIn}
+    /// With local dictation, Mobile Dive can be set up and started without an OpenRouter key.
+    private var connected:Bool {brain.routed ? RouterVault.saved || EarsChoice.isLocal : account.signedIn}
     func use(_ next:Brain){
         guard phase == .idle,!signingIn,next != brain else {return}
         Brain.chosen=next;brain=next;signedIn=connected;lastAnswer=nil;dismissError()
@@ -193,9 +194,18 @@ import AVFAudio
         use(.mix);signedIn=connected;dismissError()
         return nil
     }
+    /// Local dictation needs no key. Mobile Dive's own mix listens locally from now on.
+    func useLocalVoice(){
+        guard phase == .idle,!signingIn else {return}
+        EarsChoice.current = .local
+        if brain != .mix {Brain.chosen = .mix;brain = .mix}
+        signedIn=connected;lastAnswer=nil;dismissError()
+    }
+    /// The listening engine or the language changed in Settings.
+    func voiceChoiceChanged(){signedIn=connected}
     func signOut(){
         guard !signingIn,phase == .idle else {return}
-        do {if brain.routed {try RouterVault.clear()} else {try account.logout()};signedIn=false;lastAnswer=nil;dismissError()}
+        do {if brain.routed {try RouterVault.clear()} else {try account.logout()};signedIn=connected;lastAnswer=nil;dismissError()}
         catch {explain(.account("Unlock your phone and try again."))}
     }
 

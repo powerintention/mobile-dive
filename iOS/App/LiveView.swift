@@ -132,7 +132,8 @@ struct LiveView: View {
                         go: { step in
                             afterSheet = step
                             sheet = nil
-                        }, signOut: model.signOut, close: { sheet = nil })
+                        }, signOut: model.signOut, close: { sheet = nil },
+                        voiceChanged: model.voiceChoiceChanged)
                 case .help: HelpPage { sheet = nil }
                 case .router:
                     RouterPage(connect: {
@@ -142,7 +143,10 @@ struct LiveView: View {
                         let trouble = await model.connect(key: key)
                         if trouble == nil { sheet = nil }
                         return trouble
-                    }, close: { sheet = nil })
+                    }, close: { sheet = nil }, skip: {
+                        model.useLocalVoice()
+                        sheet = nil
+                    })
                 }
             }
             .preferredColorScheme(.light)

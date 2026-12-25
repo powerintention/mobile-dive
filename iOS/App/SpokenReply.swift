@@ -1,6 +1,5 @@
 import AVFAudio
 import Foundation
-import NaturalLanguage
 
 /// Reads Skydive's answers out loud, with the better voice or the phone's own.
 /// A call started in the background may have no app-managed audio session.
@@ -148,11 +147,10 @@ import NaturalLanguage
         until = max(until, now) + Double(sound.count) / Self.sound.sampleRate
     }
 
-    /// Such as "en". A few words aren't enough to tell, so those are the owner's.
+    /// Such as "en". The language chosen in Settings, so replies are read by the
+    /// voice of that language (Paradee: fr = ffSiwis, es = emAlex, en = afHeart).
     private static func language(of text: String) -> String {
-        let home = Locale.preferredLanguages.first ?? "en-US"
-        let guess = text.count < 12 ? nil : NLLanguageRecognizer.dominantLanguage(for: text)?.rawValue
-        return String((guess ?? home).prefix { $0 != "-" })
+        VoiceLanguage.current.short
     }
     /// The best voice of the phone's own for a language.
     private func voice(for language: String) -> AVSpeechSynthesisVoice? {

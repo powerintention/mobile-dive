@@ -19,7 +19,9 @@ enum RouterVault {
     }
     static func write(_ key: String) throws {
         let key = key.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard key.hasPrefix("sk-or-"), key.utf8.count < 400 else { throw GlideError.account("That isn’t an OpenRouter key.") }
+        // OpenRouter keys start with sk-or-. Other keys, such as a provider's own
+        // key used through OpenRouter (BYOK), are kept too. Only obvious junk is refused.
+        guard RouterVault.plausible(key) else { throw GlideError.account("That doesn’t look like a key. / Cela ne ressemble pas à une clé.") }
         let fields: [String: Any] = [kSecValueData as String: Data(key.utf8),
                                      kSecAttrAccessible as String: kSecAttrAccessibleWhenUnlockedThisDeviceOnly]
         var status = SecItemUpdate(query as CFDictionary, fields as CFDictionary)
@@ -33,6 +35,11 @@ enum RouterVault {
         }
     }
     static var saved: Bool { read() != nil }
+    /// A key is one word of a sensible length. No prefix is required.
+    static func plausible(_ key: String) -> Bool {
+        let key = key.trimmingCharacters(in: .whitespacesAndNewlines)
+        return key.utf8.count >= 8 && key.utf8.count < 400 && !key.contains(where: { $0.isWhitespace })
+    }
 }
 
 /// Sign in with OpenRouter. The owner approves it on OpenRouter's page and can
